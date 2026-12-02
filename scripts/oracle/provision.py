@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.parse
@@ -385,8 +386,8 @@ def _existente(cfg, gw, notify, inst):
 class OciGateway:
     def __init__(self, cfg, clients=None):
         import oci
-        import requests
-        self.oci, self.requests, self.cfg = oci, requests, cfg
+        import urllib3
+        self.oci, self.urllib3, self.cfg = oci, urllib3, cfg
         if clients is None:
             conf = {"user": cfg.user, "tenancy": cfg.tenancy, "fingerprint": cfg.fingerprint,
                     "key_content": cfg.private_key, "region": cfg.region}
@@ -406,7 +407,7 @@ class OciGateway:
         except self.oci.exceptions.ServiceError as e:
             raise ApiError(e.status, e.code, e.message) from None
         except (self.oci.exceptions.RequestException, self.oci.exceptions.ConnectTimeout,
-                self.requests.exceptions.RequestException) as e:
+                self.urllib3.exceptions.HTTPError, ConnectionError, TimeoutError, socket.gaierror) as e:
             raise NetworkError(type(e).__name__) from None
         except self.oci.exceptions.ClientError as e:
             raise ApiError(400, "ClientError", str(e)) from None

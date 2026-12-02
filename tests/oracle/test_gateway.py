@@ -256,11 +256,16 @@ class ConversaoDeExcecoes(unittest.TestCase):
             self.assertEqual(p.classify(ctx.exception), esperado)
 
     def test_rede_e_timeout_viram_network_error(self):
-        import requests
+        import urllib3
         for excecao in (oci.exceptions.ConnectTimeout(Exception("t")), oci.exceptions.RequestException(Exception("r")),
-                        requests.exceptions.ReadTimeout("lento")):
+                        urllib3.exceptions.ReadTimeoutError(None, "u", "lento"), TimeoutError("lento"),
+                        ConnectionResetError("reset"), __import__("socket").gaierror("dns")):
             with self.assertRaises(p.NetworkError):
                 self.chamar(excecao)
+
+    def test_erro_local_nao_vira_rede(self):
+        with self.assertRaises(PermissionError):
+            self.chamar(PermissionError("sem permissão no arquivo"))
 
     def test_erro_de_cliente_do_sdk_vira_configuracao(self):
         with self.assertRaises(p.ApiError) as ctx:
