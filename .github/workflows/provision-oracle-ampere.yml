@@ -1,0 +1,52 @@
+name: Provisionar Oracle Ampere A1
+
+# Uma tentativa por execução, sem laço. Repositório público: runner padrão é gratuito.
+# Frequência: mude o cron abaixo (cron não lê variáveis). Pausa rápida: Variable PROVISION_ENABLED=false.
+# Manual: "Run workflow" (dry_run marcado = só lê a Oracle, não cria nada).
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Só validar (não cria nada)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provision-oracle-ampere
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    if: vars.PROVISION_ENABLED != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --no-cache-dir -r scripts/oracle/requirements.txt
+      - name: Tentar criar a instância
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          OCI_AVAILABILITY_DOMAIN: ${{ vars.OCI_AVAILABILITY_DOMAIN }}
+          INSTANCE_NAME: ${{ vars.INSTANCE_NAME }}
+          ALLOW_FALLBACK: ${{ vars.ALLOW_FALLBACK }}
+          NOTIFY_PUBLIC_IP: ${{ vars.NOTIFY_PUBLIC_IP }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python scripts/oracle/provision.py
