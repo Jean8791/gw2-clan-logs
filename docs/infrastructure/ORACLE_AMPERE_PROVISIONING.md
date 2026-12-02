@@ -2,84 +2,109 @@
 
 Tenta criar **uma** VM `VM.Standard.A1.Flex` (2 OCPU, 12 GB, Ubuntu 24.04 ARM64, Always Free) a cada ~30 minutos, sem depender de máquina ligada. Não migra o site e não mexe na VM atual (1 GB).
 
+## Desligado por padrão
+
+| Situação | Resultado |
+|---|---|
+| Agendado, sem a Variable `PROVISION_ENABLED` | o job nem começa |
+| Agendado, `PROVISION_ENABLED=true` | tentativa real |
+| Manual, `dry_run` marcado (padrão do botão) | **só lê** a Oracle, mesmo desligado |
+| Manual, `dry_run` desmarcado, sem `PROVISION_ENABLED=true` | o script sai sem tocar na Oracle |
+| Manual, `dry_run` desmarcado, `PROVISION_ENABLED=true` | tentativa real |
+
+Só o texto exato `true` liga. Faltar variável, Secret ou valor nunca autoriza criar nada.
+
 ## Como funciona
 
 ```
-cron (minutos 17 e 47) ──► workflow provision-oracle-ampere
-   │ PROVISION_ENABLED = false? ──► nada roda
-   ▼
-provision.py (um ciclo, sem laço)
-   ├─ região da conta == OCI_REGION (região principal)?  não ► CRÍTICO
-   ├─ já existe instância com o nome (PROVISIONING/RUNNING/STOPPED…)? sim ► não cria; se RUNNING e ainda
-   │      não avisada ► Discord "criada" + tag notificado=sim
-   ├─ limites livres (OCPU/RAM do A1) e boot volumes (≤ 200 GB)? não ► CRÍTICO
-   ├─ dry-run? ► só informa e sai
-   ├─ LaunchInstance (token novo por tentativa) ► sem vaga: sai com sucesso, sem aviso
-   └─ aceito ► espera até 5 min ficar RUNNING ► valida ► Discord
+cron (minutos 17 e 47) ──► workflow (PROVISION_ENABLED=true?) ──► provision.py (um ciclo, sem laço)
+   ├─ região da conta == OCI_REGION (região principal)?            não ► CRÍTICO
+   ├─ pré-verificação (só leitura): compartimento, sub-rede pública, imagem Ubuntu 24.04 aarch64,
+   │      shape compatível, Availability Domains                    falhou ► CRÍTICO
+   ├─ instâncias da automação (nome OU tag gerenciado-por): >1 ► CRÍTICO; 1 ► não cria;
+   │      se RUNNING e ainda não avisada ► Discord + tag notificado=sim
+   ├─ consumo da conta toda: A1 (OCPU/RAM, inclusive paradas) e volumes (boot + bloco, inclusive soltos)
+   │      não cabe, ou não deu para medir ► CRÍTICO (nada é criado)
+   ├─ dry-run? ► só informa e sai (nenhuma escrita, nenhum Discord)
+   ├─ LaunchInstance com token estável por dia
+   │      sem capacidade (500 "Out of host capacity") ► sai OK, sem aviso
+   │      timeout / 5xx / 409 (inconclusivo) ► reconcilia: relê a lista 4× (20 s) antes de qualquer outra coisa
+   └─ aceito ► espera até 5 min a VM ligar ► valida ► Discord ► tag notificado=sim
 ```
 
-- **Sem duplicidade:** a trava é a existência da instância (nome + estados vivos) e `concurrency` do workflow. Timeout após o pedido: a próxima execução lista as instâncias antes de qualquer nova tentativa.
-- **Sem vaga** (HTTP 500 "Out of host capacity") não é falha e não gera aviso. Erros de autenticação, permissão, configuração, limite gratuito e região geram aviso no Discord e falham o job. 429: para e tenta na próxima. Rede/timeout: tenta na próxima. Resposta inesperada: sai com código 2 (job falha), sem recriar.
-- **Shape fixo** `VM.Standard.A1.Flex`, no máximo 2 OCPU e 12 GB (limite Always Free vigente; confirme em *Governance > Limits, Quotas and Usage*). Boot volume de 50 GB (mínimo da Oracle: 47; total gratuito: 200).
-- **Alternativas** 1×12, 1×8 e 1×6 só com `ALLOW_FALLBACK=true`. Uma instância menor continua gratuita, mas aumentar depois exige redimensionar à mão.
+### Duplicidade e consistência eventual
+- **Dono da VM:** a VM criada recebe a tag `gerenciado-por=provision-a1`. A automação a reconhece pela tag **ou** pelo nome, então renomear à mão não libera uma segunda criação. Mais de uma VM da automação é erro crítico.
+- **Token (`opc-retry-token`):** a Oracle o descreve como forma de repetir um pedido após timeout ou erro de servidor sem executá-lo duas vezes, válido por 24 h e invalidável por operações conflitantes. A Oracle **não documenta** o comportamento do token depois de uma falha de capacidade nem de uma VM apagada. Por isso o token é **estável por janela de 30 minutos** (para a mesma combinação compartimento, nome, AD, OCPU, RAM): repetir um pedido na mesma janela devolve a VM já criada em vez de criar outra, e um token "queimado" não trava as execuções seguintes. Entre janelas, a proteção é a leitura da lista de instâncias (tag/nome) no começo de cada execução.
+- **Resposta inconclusiva** nunca leva a outro pedido na mesma execução. A reconciliação é sem estado externo: o estado está na própria Oracle (tag e lista) e no token determinístico, sem ampliar permissões do GitHub.
+- **Janela residual:** se a lista da Oracle demorar a mostrar uma VM criada por uma resposta inconclusiva por mais de ~30 min (a janela do token), um segundo pedido seria possível. O consumo medido antes de criar (A1 já usado) é a última barreira.
+
+### Gratuidade
+- O script **não usa os "limites de serviço"** da OCI como prova de gratuidade (são tetos da conta, não a franquia Always Free). Ele soma, em **todos os compartimentos acessíveis**: OCPU/RAM de todas as instâncias A1 não terminadas (ligadas ou paradas) e GB de boot volumes (inclusive soltos) e volumes de bloco não terminados. Só cria se `A1 usado + pedido ≤ 2 OCPU / 12 GB` e `armazenamento + 50 GB ≤ 200 GB`.
+- Se não conseguir medir (falta permissão de leitura em algum compartimento), **bloqueia** a criação.
+- Valores (página Always Free Resources da Oracle, consultada em 2026-12-02, e confirmados pelo dono da conta): A1 com 2 OCPU e 12 GB no total (o antigo 4/24 acabou), 200 GB de armazenamento em bloco/boot (mínimo de 47 GB por boot volume), só na região principal. Fontes secundárias divergem na data da mudança: **revalide em *Governance > Limits, Quotas and Usage* na sua conta**. Errar para menos só bloqueia mais.
+- Shape fixo `VM.Standard.A1.Flex`, boot de 50 GB. Alternativas 1×12, 1×8, 1×6 só com `ALLOW_FALLBACK=true` (se a Oracle recusar a proporção, passa para a próxima).
+- **O script não impede cobrança** e não habilita Pay As You Go. Verificação manual obrigatória no console (*Governance > Cost Analysis*): confira que a conta é *Always Free*/trial sem upgrade, que nada fora do gratuito foi criado (IP reservado, tráfego de saída, backups de volume além de 5, Load Balancer, NAT Gateway), e o consumo de cada compartimento. Alerta de orçamento não bloqueia gasto.
 
 ## Configurar
 
-### 1. Usuário IAM dedicado (Oracle)
-1. Crie o grupo `gha-provision` e o usuário `gha-provision` (sem senha de console, sem permissão de administrador) e coloque o usuário no grupo.
-2. Em *API Keys*, gere um par de chaves **no seu computador** (guarde a privada em arquivo 600, fora de repositório) e envie só a pública. Anote a *fingerprint*.
-3. Política (no compartimento usado; **valide no console** se o `where` aceita todas as permissões abaixo, pois a lista exata depende da Oracle):
+### 1. Compartimento exclusivo e usuário IAM (Oracle)
+1. Crie o compartimento `gw2-a1` (filho do raiz), **separado do servidor em produção**, e nele uma VCN com sub-rede **pública** (portas 80/443/22 liberadas na security list). Assim as permissões de escrita nunca tocam a produção.
+2. Crie o grupo e o usuário `gha-provision` (sem senha de console, sem administrador) e gere a API key **no seu computador** (privada em arquivo 600 fora de repositório; só a pública vai para o console). Anote a *fingerprint*.
+3. Política sugerida (**valide no construtor de políticas e com o dry-run; não presuma que está completa**):
 ```
-allow group gha-provision to manage instances in compartment <compartimento> where any {request.permission='INSTANCE_CREATE', request.permission='INSTANCE_READ', request.permission='INSTANCE_UPDATE'}
-allow group gha-provision to read instance-images in compartment <compartimento>
-allow group gha-provision to use virtual-network-family in compartment <compartimento>
-allow group gha-provision to read volume-family in compartment <compartimento>
-allow group gha-provision to read vnic-attachments in compartment <compartimento>
-allow group gha-provision to read limits in tenancy
-allow group gha-provision to inspect tenancies in tenancy
+# escrita: só no compartimento novo; sem apagar nada
+allow group gha-provision to manage instances in compartment gw2-a1 where any {request.permission='INSTANCE_CREATE', request.permission='INSTANCE_READ', request.permission='INSTANCE_UPDATE'}
+allow group gha-provision to use virtual-network-family in compartment gw2-a1
+allow group gha-provision to use volume-family in compartment gw2-a1
+# leitura: para medir o consumo gratuito em todos os compartimentos
+allow group gha-provision to read instance-family in tenancy
+allow group gha-provision to read volume-family in tenancy
+allow group gha-provision to inspect compartments in tenancy
 allow group gha-provision to inspect availability-domains in tenancy
+allow group gha-provision to inspect tenancies in tenancy
 ```
-A intenção é **não** conceder `INSTANCE_DELETE`/terminar instância. Se a Oracle exigir `manage instance-family`, o usuário passa a poder apagar: nesse caso mantenha o compartimento exclusivo para esta VM.
+Sem permissão de excluir instância, volume ou rede, e nada de escrita no compartimento da VM atual. Se a Oracle exigir `manage instance-family` para o `LaunchInstance`, a VM nova passa a poder ser apagada pela automação (a atual, não): mantenha o compartimento exclusivo e confira. Se a leitura tenancy-wide for negada, o script bloqueia a criação em vez de arriscar.
 
 ### 2. GitHub Secrets (*Settings > Secrets and variables > Actions > Secrets*)
-`OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY` (conteúdo completo da chave privada), `OCI_COMPARTMENT_OCID`, `OCI_SUBNET_OCID` (sub-rede pública com portas 80/443 liberadas), `OCI_SSH_PUBLIC_KEY`, `DISCORD_WEBHOOK`.
+`OCI_TENANCY_OCID`, `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_PRIVATE_KEY` (conteúdo completo), `OCI_COMPARTMENT_OCID` (o `gw2-a1`), `OCI_SUBNET_OCID`, `OCI_SSH_PUBLIC_KEY` (formato `ssh-ed25519 AAAA...`, validado), `DISCORD_WEBHOOK` (opcional).
 
-### 3. GitHub Variables (não sensíveis)
+### 3. GitHub Variables
 | Variável | Padrão | Uso |
 |---|---|---|
-| `OCI_REGION` | obrigatória | região **principal** da conta, ex. `sa-saopaulo-1` |
+| `PROVISION_ENABLED` | **desligado** | `true` autoriza criar. Pausa: apague ou ponha `false` |
+| `OCI_REGION` | obrigatória | região **principal**, ex. `sa-saopaulo-1` |
 | `OCI_AVAILABILITY_DOMAIN` | todos | restringe a um AD |
 | `INSTANCE_NAME` | `gw2-a1` | nome da instância |
 | `ALLOW_FALLBACK` | `false` | permite 1×12, 1×8, 1×6 |
 | `NOTIFY_PUBLIC_IP` | `false` | inclui o IP no aviso (o Discord guarda a mensagem) |
-| `PROVISION_ENABLED` | ligado | `false` pausa o agendamento |
 
-### 4. Webhook do Discord
-No canal: *Editar canal > Integrações > Webhooks > Novo webhook*, copie a URL para o Secret. O script só aceita URLs `https://discord.com/api/webhooks/...`. <!-- segredo-ok: só o prefixo -->
+### 4. Webhook do Discord (opcional)
+No canal: *Editar canal > Integrações > Webhooks > Novo webhook*. O script só aceita `https://discord.com/api/webhooks/...` (sem porta, sem usuário na URL) e **não segue redirecionamentos**. Sem webhook o aviso vira só log; o sucesso continua visível na aba *Actions*. <!-- segredo-ok: só o prefixo -->
 
 ## Operar
-- **Testar sem criar:** *Actions > Provisionar Oracle Ampere A1 > Run workflow* com `dry_run` marcado. Valida credenciais, região, limites e boot volumes. Se `free_ocpus` falhar com 404/400, o nome do limite (`standard-a1-core-count`) não vale na conta: ajuste antes de ativar.
-- **Rodar de verdade:** o mesmo botão com `dry_run` desmarcado.
-- **Acompanhar:** aba *Actions*; cada log termina com uma linha de resultado. OCIDs aparecem como `ocid1.***`.
-- **Intervalo:** edite a linha `cron` do workflow (30 min = `17,47 * * * *`; 1 h = `17 * * * *`).
-- **Depois do sucesso:** execuções seguintes veem a instância, não criam nada nem avisam. Para encerrar de vez, defina `PROVISION_ENABLED=false` ou *Actions > ... > Disable workflow*. Reativar: apague a variável (ou `true`) e *Enable workflow*. O workflow não se desativa sozinho para não dar `actions: write` ao token.
-- **Conferir:** console Oracle > *Compute > Instances* (nome, shape, 2 OCPU/12 GB, estado *Running*).
+- **Testar sem criar:** *Actions > Provisionar Oracle Ampere A1 > Run workflow* com `dry_run` marcado. Funciona com `PROVISION_ENABLED` desligado. Lê: região principal, compartimento, sub-rede, imagem Ubuntu 24.04 aarch64, shape, ADs, consumo A1 e de volumes. **Não escreve nada e não manda Discord.** O dry-run **não prova** que as permissões de criar estão certas: `INSTANCE_CREATE`, criação da VNIC/IP público, volume de boot e uso da imagem só se confirmam numa criação real (um erro 404/403 nela vira aviso crítico).
+- **Ativar:** crie a Variable `PROVISION_ENABLED=true`. **Parar:** apague a variável (ou *Disable workflow*).
+- **Acompanhar:** aba *Actions*; OCIDs aparecem como `ocid1.***`. Códigos de saída: 0 normal/sem vaga, 1 crítico (job vermelho e e-mail do GitHub), 2 resposta inconclusiva.
+- **Intervalo:** edite o `cron` do workflow (30 min = `17,47 * * * *`; 1 h = `17 * * * *`).
+- **Depois do sucesso:** a existência da VM (tag) bloqueia novas criações e o aviso sai uma vez. **O workflow continua rodando** (só lê) até você agir: defina `PROVISION_ENABLED=false`. O workflow não se desativa sozinho para não dar `actions: write` ao token; a mensagem do Discord pede essa ação.
+- **RUNNING não é pronto:** o aviso diz só que a Oracle mostra a VM ligada. SO inicializado e SSH **não** são verificados: teste `ssh` antes de migrar.
+- **Avisos críticos:** nas execuções agendadas vão ao Discord só nas execuções das 12h UTC (**até 2 por dia**, sujeito a atraso do cron do GitHub); manuais sempre. O job vermelho e o e-mail do GitHub continuam a cada execução até você corrigir ou pausar.
 
 ## Consumo do GitHub Actions
-Repositório público: runner `ubuntu-latest` padrão é **gratuito e sem limite de minutos**. Cada execução leva cerca de 30 s a 1 min (até 6 min se a Oracle aceitar e a VM demorar a subir); 48 execuções/dia ≈ 25–50 min/dia. Se o repositório virar privado, conta na franquia (2.000 min/mês no plano Free): o `uptime.yml` (15 min) já usa ~1.500, então o intervalo teria de subir para 2 h ou mais.
+Repositório público: `ubuntu-latest` padrão é **gratuito e sem limite de minutos**. Cada execução leva ~1 min (até ~7 min se a Oracle aceitar a VM). Se o repositório virar privado, conta na franquia (2.000 min/mês no Free): o `uptime.yml` já usa ~1.500, então o intervalo teria de subir para 2 h ou mais.
 
-## Limitações e riscos
-- **Gratuidade não é garantida pelo script.** Ele confere shape, teto 2 OCPU/12 GB, limites livres e boot volumes **do compartimento**; **valide no console**: boot volumes de outros compartimentos, volumes de bloco, IP reservado e tráfego de saída. Alerta de orçamento não bloqueia cobrança. Conta **Pay As You Go** pode cobrar se algo passar do gratuito: não faça upgrade sem conferir.
-- Acima do limite gratuito a Oracle desativa as instâncias A1 e apaga em 30 dias.
-- Aviso crítico repete a cada execução (sem estado entre elas): ao receber um, corrija ou pause com `PROVISION_ENABLED=false`.
-- Agendamentos de repositório sem atividade por 60 dias são desativados pelo GitHub; o `cron` só vale na branch padrão.
-- A Oracle não documenta o comportamento do `opc-retry-token` após falha de capacidade; por isso cada tentativa usa token novo e a proteção contra duplicidade é a listagem.
-- A trava contra duplicidade é o **nome** da instância: renomear a VM à mão ou mudar `INSTANCE_NAME` depois de criada permite uma segunda tentativa (o limite livre de OCPU/RAM do A1 ainda a barra).
-- As actions usam tag (`@v4`, `@v5`), não SHA, e as dependências transitivas do `oci` não têm lockfile com hashes: risco de cadeia de suprimentos aceito por simplicidade.
-- O código de acesso à Oracle (`OciGateway`) não é coberto pelos testes (que são sem rede): o dry-run é o teste dele.
-
-## Segurança
-Segredos só em GitHub Secrets; a chave privada vai direto para o SDK (`key_content`), nunca para arquivo, log, cache ou artefato (checkout sem credencial persistida, sem `actions/cache`). `permissions: contents: read`. Para trocar a chave: gere outra, suba a pública, atualize os Secrets e remova a antiga. Vazou algo? Apague a API key no console Oracle e o Secret.
+## Segurança e dependências
+- Segredos só em GitHub Secrets; a chave privada vai direto para o SDK (`key_content`), nunca para arquivo, log, cache ou artefato. `permissions: contents: read`, checkout sem credencial persistida, sem `actions/cache`. O repositório é público: logs sem OCID, IP ou nome de conta.
+- **Actions fixadas por SHA completo** (`checkout` v4.3.1, `setup-python` v5.6.0). Atualize trocando o SHA e a tag no comentário.
+- **Dependências com hash:** `scripts/oracle/requirements.in` → `requirements.txt` (`pip-compile --generate-hashes`), instalado com `pip install --require-hashes`. `pip-audit` na data da geração: nenhuma vulnerabilidade conhecida. Para atualizar: edite o `.in`, recompile e rode `pip-audit -r scripts/oracle/requirements.txt`.
+- Trocar a chave: gere outra, suba a pública, atualize os Secrets, remova a antiga. Vazou algo? Apague a API key no console e o Secret.
 
 ## Testes
-`python3 -m unittest discover -s tests/oracle -v` (sem rede e sem a lib `oci`; roda no CI).
+`python3 -m unittest discover -s tests/oracle -v`. Os de lógica (`test_provision.py`) rodam sem rede e sem a lib `oci`; os do gateway (`test_gateway.py`) usam o SDK real com clientes simulados (instale com `pip install --require-hashes -r scripts/oracle/requirements.txt`; sem a lib são pulados; o CI roda tudo). Nenhum cria recurso na Oracle.
+
+## Limitações conhecidas
+- A trava depende de a Oracle listar a VM; ver "Janela residual".
+- O limite exato dos nomes e permissões da Oracle só se confirma na conta real (dry-run e primeira criação).
+- Backups de volume, IP reservado, tráfego de saída e demais serviços não são medidos. Compartimentos em exclusão (DELETING) não entram na soma de armazenamento.
+- Timeout ou resposta inconclusiva no pedido de criação deixam o job vermelho (código 2) mesmo sem erro da sua parte: é de propósito, o resultado é desconhecido.
+- Sem estado persistente entre execuções além da Oracle: o aviso crítico diário é por horário, não por memória.

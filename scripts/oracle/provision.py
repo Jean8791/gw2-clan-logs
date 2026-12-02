@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Tenta criar UMA instância Oracle Ampere A1 (Always Free) por execução.
 
-Roda no GitHub Actions (agendado). Sem laço infinito: um ciclo e sai.
+Roda no GitHub Actions. Um ciclo e sai, sem laço infinito.
+Só cria algo com PROVISION_ENABLED=true e DRY_RUN desligado; o dry-run só lê.
 Códigos de saída: 0 = nada a fazer / sem vaga / tentar depois; 1 = erro crítico
-(autenticação, permissão, configuração, limite gratuito); 2 = resposta inconclusiva.
+(autenticação, permissão, configuração, consumo gratuito); 2 = resposta inconclusiva.
 """
 import hashlib
 import json
@@ -11,22 +12,28 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 SHAPE = "VM.Standard.A1.Flex"  # fixo de propósito: outro shape poderia gerar cobrança
-MAX_OCPUS, MAX_MEMORY_GB = 2, 12  # teto Always Free do A1 (conferir no console: Limits, Quotas and Usage)
-BOOT_VOLUME_GB = 50  # mínimo da Oracle é 47; o total gratuito é 200
-BOOT_TOTAL_GB = 200
+MAX_OCPUS, MAX_MEMORY_GB = 2, 12  # Always Free do A1, somando todas as instâncias da conta
+BOOT_VOLUME_GB = 50  # mínimo da Oracle é 47
+STORAGE_TOTAL_GB = 200  # boot volumes + volumes de bloco da conta toda
 ATTEMPTS = [(2, 12), (1, 12), (1, 8), (1, 6)]  # só a primeira vale sem ALLOW_FALLBACK
 LIVE_STATES = {"PROVISIONING", "STARTING", "RUNNING", "STOPPING", "STOPPED"}
+DEAD_STATES = {"TERMINATING", "TERMINATED"}  # qualquer outro estado (ex.: MOVING) ainda é uma VM existente
+TAG_KEY, TAG_VALUE = "gerenciado-por", "provision-a1"
 POLL_SECONDS, POLL_LIMIT_SECONDS = 15, 300
+RECONCILE_TRIES, RECONCILE_WAIT = 4, 20
 EXIT_OK, EXIT_CRITICAL, EXIT_INCONCLUSIVE = 0, 1, 2
+OFF, DRY, REAL = "desligado", "dry-run", "real"
 
 CAPACITY, LIMIT, AUTH, PERMISSION, CONFIG, RATE, INCONCLUSIVE = (
     "capacity", "limit", "auth", "permission", "config", "rate", "inconclusive")
+
+SSH_KEY = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/]+={0,3}( \S.*)?")
 
 
 class ApiError(Exception):
@@ -52,6 +59,17 @@ def log(msg):
     print(redact(msg), flush=True)
 
 
+def _flag(env, nome):
+    return env.get(nome, "").strip().lower() == "true"
+
+
+def mode_from_env(env):
+    """Sem PROVISION_ENABLED=true nada é criado; o dry-run manual sempre pode ler."""
+    if _flag(env, "DRY_RUN"):
+        return DRY
+    return REAL if _flag(env, "PROVISION_ENABLED") else OFF
+
+
 @dataclass
 class Config:
     region: str
@@ -64,6 +82,7 @@ class Config:
     private_key: str = ""
     name: str = "gw2-a1"
     availability_domain: str = ""
+    enabled: bool = False
     allow_fallback: bool = False
     notify_ip: bool = False
     dry_run: bool = False
@@ -80,11 +99,12 @@ class Config:
         nome = env.get("INSTANCE_NAME", "").strip() or "gw2-a1"
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", nome):
             raise ConfigError("INSTANCE_NAME inválido")
-        flag = lambda k: env.get(k, "").strip().lower() == "true"
-        return cls(**{campo: env[k] for k, campo in obrigatorias.items()}, name=nome,
+        if not SSH_KEY.fullmatch(env["OCI_SSH_PUBLIC_KEY"].strip()):
+            raise ConfigError("OCI_SSH_PUBLIC_KEY não parece uma chave SSH pública")
+        return cls(**{campo: env[k].strip() for k, campo in obrigatorias.items()}, name=nome,
                    availability_domain=env.get("OCI_AVAILABILITY_DOMAIN", "").strip(),
-                   allow_fallback=flag("ALLOW_FALLBACK"), notify_ip=flag("NOTIFY_PUBLIC_IP"),
-                   dry_run=flag("DRY_RUN"))
+                   enabled=_flag(env, "PROVISION_ENABLED"), allow_fallback=_flag(env, "ALLOW_FALLBACK"),
+                   notify_ip=_flag(env, "NOTIFY_PUBLIC_IP"), dry_run=_flag(env, "DRY_RUN"))
 
 
 def build_attempts(allow_fallback):
@@ -102,73 +122,117 @@ def classify(err):
     if err.code == "LimitExceeded":
         return LIMIT
     if err.status == 500 and "capacity" in texto:
-        return CAPACITY
+        return CAPACITY  # única rejeição definitiva: a Oracle disse que não criou
     if err.status == 400:
         return CONFIG
-    return INCONCLUSIVE
+    return INCONCLUSIVE  # 409, outros 5xx: pode ter criado
+
+
+def retry_token(cfg, ad, ocpus, memory, agora):
+    """Estável por janela de 30 min: repetir um pedido inconclusivo na mesma janela devolve a VM já
+    criada em vez de criar outra. Janela curta de propósito: um token "queimado" por falha de capacidade
+    (caso que a Oracle não documenta) ou uma VM já apagada não travam as execuções seguintes, que
+    verificam a lista de instâncias antes de qualquer novo pedido."""
+    janela = f"{agora:%Y%m%d%H}{agora.minute // 30}"
+    return hashlib.sha256(f"{cfg.compartment}|{cfg.name}|{ad}|{ocpus}|{memory}|{janela}".encode()).hexdigest()[:40]
 
 
 # ---------- avisos no Discord ----------
 
+def valid_webhook(url):
+    u = urllib.parse.urlparse(url)
+    return (u.scheme == "https" and u.hostname == "discord.com" and u.port is None and u.username is None
+            and u.path.startswith("/api/webhooks/"))  # segredo-ok: só o prefixo
+
+
+class _SemRedirecionar(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _abrir(req):
+    return urllib.request.build_opener(_SemRedirecionar).open(req, timeout=10)
+
+
 def post_discord(url, text):
-    if not url.startswith("https://discord.com/api/webhooks/"):  # segredo-ok: só o prefixo
-        log("Webhook do Discord recusado: endereço fora de discord.com/api/webhooks.")
+    if not valid_webhook(url):
+        log("Webhook do Discord recusado: precisa ser https, discord.com e /api/webhooks/.")
         return False
     req = urllib.request.Request(
         url, data=json.dumps({"content": text[:1900]}).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "provision-a1"})
     try:
-        urllib.request.urlopen(req, timeout=10).close()
+        _abrir(req).close()
         return True
     except Exception as e:  # o aviso nunca derruba a execução
         log(f"Falha ao avisar no Discord ({type(e).__name__}).")
         return False
 
 
-def make_notifier(url):
+def _so_log(kind, text):
+    log(f"dry-run: aviso '{kind}' não enviado ao Discord: {text}")
+    return True
+
+
+def make_notifier(url, event="", dry_run=False, now=None):
+    """Discord é opcional (sem URL, vale o log). Crítico agendado: só nas execuções das 12h UTC (até 2 por dia)."""
+    if dry_run:
+        return _so_log
+
     def notify(kind, text):
+        agora = now or datetime.now(timezone.utc)
+        if kind == "critico" and event == "schedule" and agora.hour != 12:
+            log("Aviso crítico agendado fora da janela diária (12h UTC); vale o log e o e-mail do GitHub.")
+            return True
         if not url:
-            log("DISCORD_WEBHOOK não definido; o aviso de sucesso repete até ele existir.")
-            return False
+            log("DISCORD_WEBHOOK não definido; vale o log.")
+            return True
         return post_discord(url, text)
     return notify
 
 
 def success_text(cfg, inst, ip):
     linhas = [
-        f"✅ Instância **{cfg.name}** criada e em execução.",
+        f"✅ Instância **{cfg.name}** criada: a Oracle a mostra como {inst['state']}.",
+        "Ainda não verificado: SO inicializado e SSH. Teste o acesso antes de migrar o site.",
         f"Região: {cfg.region} | AD: {inst['ad']}",
         f"Shape: {inst['shape']} | Arquitetura: ARM64 (aarch64)",
         f"OCPUs: {inst['ocpus']} | RAM: {inst['memory']} GB | SO: Ubuntu 24.04",
-        f"Estado: {inst['state']}",
     ]
     if cfg.notify_ip and ip:
         linhas.append(f"IP público: {ip}")
     linhas.append(f"Horário: {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC")
     linhas.append(f"Console: https://cloud.oracle.com/compute/instances/{inst['id']}?region={cfg.region}")
-    linhas.append("Novas tentativas de criação estão bloqueadas. Desative o agendamento (veja o manual).")
+    linhas.append("Novas criações estão bloqueadas, mas o agendamento continua rodando: "
+                  "AÇÃO MANUAL: defina PROVISION_ENABLED=false ou desative o workflow.")
     return "\n".join(linhas)
 
 
 # ---------- fluxo ----------
 
-def run(cfg, gw, notify, sleep=time.sleep):
+def run(cfg, gw, notify, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc)):
+    if cfg.dry_run:
+        notify = _so_log
+    elif not cfg.enabled:
+        log("Provisionamento desabilitado (PROVISION_ENABLED não é 'true'). Nada foi feito.")
+        return EXIT_OK
     try:
-        return _run(cfg, gw, notify, sleep)
+        return _run(cfg, gw, notify, sleep, clock)
     except NetworkError as e:
         log(f"Rede/timeout ({e}). Nada foi criado nesta execução; a próxima reconcilia.")
         return EXIT_OK
     except ApiError as e:
-        return _tratar(cfg, notify, classify(e), e)
+        return _tratar(notify, classify(e), e)
 
 
 def _critico(notify, motivo):
     log(f"CRÍTICO: {motivo}")
-    notify("critico", f"🛑 Provisionamento Oracle A1 interrompido: {motivo}\nCorrija e reative o workflow.")
+    notify("critico", f"🛑 Provisionamento Oracle A1 interrompido: {motivo}\n"
+                      "Corrija ou pause com PROVISION_ENABLED=false (o agendamento não se desativa sozinho).")
     return EXIT_CRITICAL
 
 
-def _tratar(cfg, notify, categoria, e):
+def _tratar(notify, categoria, e):
     if categoria == AUTH:
         return _critico(notify, "autenticação falhou (usuário, fingerprint ou chave inválidos)")
     if categoria == PERMISSION:
@@ -184,35 +248,49 @@ def _tratar(cfg, notify, categoria, e):
     return EXIT_INCONCLUSIVE
 
 
-def _run(cfg, gw, notify, sleep):
+def _run(cfg, gw, notify, sleep, clock):
     if gw.home_region() != cfg.region:
         return _critico(notify, "OCI_REGION não é a região principal da conta (Always Free só nela)")
 
+    problemas = gw.preflight()
+    if problemas:
+        return _critico(notify, "pré-verificação falhou: " + "; ".join(problemas))
+
     existentes = gw.find_instances(cfg.name)
+    if len(existentes) > 1:
+        return _critico(notify, "há mais de uma instância da automação; nada será criado")
     if existentes:
         return _existente(cfg, gw, notify, existentes[0])
 
     ads = [cfg.availability_domain] if cfg.availability_domain else gw.availability_domains()
-    if _boot_estouraria(gw):
-        return _critico(notify, f"boot volumes + {BOOT_VOLUME_GB} GB passariam de {BOOT_TOTAL_GB} GB gratuitos")
+    if not ads:
+        return _critico(notify, "nenhum Availability Domain encontrado")
 
-    tentativas = [a for a in build_attempts(cfg.allow_fallback) if _cabe(gw, ads, *a)]
+    try:
+        ocpus_usadas, memoria_usada = gw.a1_usage()
+        armazenado = gw.storage_gb()
+    except ApiError:
+        return _critico(notify, "não consegui medir o consumo gratuito da conta (falta leitura em todos os "
+                                "compartimentos); criação bloqueada")
+    if armazenado + BOOT_VOLUME_GB > STORAGE_TOTAL_GB:
+        return _critico(notify, f"{armazenado} GB em volumes + {BOOT_VOLUME_GB} GB passariam de "
+                                f"{STORAGE_TOTAL_GB} GB gratuitos")
+    tentativas = [(o, m) for o, m in build_attempts(cfg.allow_fallback)
+                  if ocpus_usadas + o <= MAX_OCPUS and memoria_usada + m <= MAX_MEMORY_GB]
     if not tentativas:
-        return _critico(notify, "limite gratuito de OCPU/RAM do A1 sem espaço para a configuração")
+        return _critico(notify, f"A1 já usa {ocpus_usadas} OCPU/{memoria_usada} GB: não cabe no gratuito")
 
     if cfg.dry_run:
-        log(f"dry-run: tentaria {tentativas} em {len(ads)} AD(s). Nada foi criado.")
+        log(f"dry-run: tentaria {tentativas} em {len(ads)} AD(s). Nada foi criado. Permissões de criação "
+            "(instância, VNIC) só se confirmam numa criação real.")
         return EXIT_OK
 
-    seed = os.environ.get("GITHUB_RUN_ID", "") + os.environ.get("GITHUB_RUN_ATTEMPT", "") or uuid.uuid4().hex
     for i, (ocpus, memory) in enumerate(tentativas):
-        for ad in (a for a in ads if _cabe(gw, [a], ocpus, memory)):
-            token = hashlib.sha256(f"{seed}-{i}-{ad}".encode()).hexdigest()[:40]
+        for ad in ads:
             try:
-                inst = gw.launch(ad, ocpus, memory, token)
+                inst = gw.launch(ad, ocpus, memory, retry_token(cfg, ad, ocpus, memory, clock()))
             except NetworkError:
-                log("Timeout no pedido de criação: o estado é desconhecido. A próxima execução reconcilia.")
-                return EXIT_OK
+                return _inconclusivo(cfg, gw, notify, sleep)
             except ApiError as e:
                 categoria = classify(e)
                 if categoria == CAPACITY:
@@ -222,20 +300,26 @@ def _run(cfg, gw, notify, sleep):
                 if categoria == CONFIG and i > 0:
                     log(f"A Oracle recusou {ocpus} OCPU/{memory} GB; indo para a próxima.")
                     break
-                return _tratar(cfg, notify, categoria, e)
-            log(f"Pedido de criação aceito ({ocpus} OCPU/{memory} GB). Aguardando ficar operacional.")
+                if categoria == INCONCLUSIVE:
+                    return _inconclusivo(cfg, gw, notify, sleep)
+                return _tratar(notify, categoria, e)
+            log(f"Pedido de criação aceito ({ocpus} OCPU/{memory} GB). Aguardando a VM ligar.")
             return _aguardar(cfg, gw, notify, inst, sleep)
     log("Sem capacidade agora. Tenta na próxima execução.")
     return EXIT_OK
 
 
-def _cabe(gw, ads, ocpus, memory):
-    return any(gw.free_ocpus(ad) >= ocpus and gw.free_memory_gb(ad) >= memory for ad in ads)
-
-
-def _boot_estouraria(gw):
-    # os 200 GB gratuitos valem para a conta toda: soma todos os ADs, não só os usados na tentativa
-    return sum(gw.boot_volume_gb(ad) for ad in gw.availability_domains()) + BOOT_VOLUME_GB > BOOT_TOTAL_GB
+def _inconclusivo(cfg, gw, notify, sleep):
+    """O pedido pode ter criado a VM. Nada novo é pedido antes de olhar a Oracle de novo."""
+    log("Resposta inconclusiva ao pedido de criação. Reconciliando antes de qualquer nova tentativa.")
+    for tentativa in range(RECONCILE_TRIES):
+        achadas = gw.find_instances(cfg.name)
+        if achadas:
+            return _aguardar(cfg, gw, notify, achadas[0], sleep)
+        if tentativa < RECONCILE_TRIES - 1:
+            sleep(RECONCILE_WAIT)
+    log("A instância não apareceu. A próxima execução lê a lista de novo antes de qualquer pedido.")
+    return EXIT_INCONCLUSIVE
 
 
 def _aguardar(cfg, gw, notify, inst, sleep):
@@ -279,36 +363,42 @@ def _concluir(cfg, gw, notify, inst):
         gw.mark_notified(inst["id"])
     except (NetworkError, ApiError):
         log("Não consegui gravar a tag 'notificado'; o aviso pode se repetir na próxima execução.")
-    log("Instância operacional. Novas criações bloqueadas pela existência dela.")
+    log("Instância pronta. Novas criações bloqueadas pela existência dela.")
     return EXIT_OK
 
 
 def _existente(cfg, gw, notify, inst):
-    log(f"Instância '{cfg.name}' já existe (estado {inst['state']}). Nenhuma criação.")
-    if inst["state"] == "RUNNING" and inst["tags"].get("notificado") != "sim":
-        return _concluir(cfg, gw, notify, inst)
+    log(f"Instância da automação já existe (estado {inst['state']}). Nenhuma criação.")
     achados = _problemas(inst)
     if achados:
         return _critico(notify, "instância existente fora da configuração gratuita: " + "; ".join(achados))
+    if cfg.dry_run:
+        log("dry-run: nada é avisado nem gravado na instância.")
+        return EXIT_OK
+    if inst["state"] == "RUNNING" and inst["tags"].get("notificado") != "sim":
+        return _concluir(cfg, gw, notify, inst)
     return EXIT_OK
 
 
-# ---------- acesso real à Oracle (não coberto pelos testes; use o dry-run) ----------
+# ---------- acesso real à Oracle (testado com clientes simulados; o dry-run testa a conta) ----------
 
 class OciGateway:
-    def __init__(self, cfg):
+    def __init__(self, cfg, clients=None):
         import oci
         import requests
         self.oci, self.requests, self.cfg = oci, requests, cfg
-        conf = {"user": cfg.user, "tenancy": cfg.tenancy, "fingerprint": cfg.fingerprint,
-                "key_content": cfg.private_key, "region": cfg.region}
-        oci.config.validate_config(conf)
-        opcoes = {"retry_strategy": oci.retry.NoneRetryStrategy(), "timeout": (10, 60)}
-        self.compute = oci.core.ComputeClient(conf, **opcoes)
-        self.network = oci.core.VirtualNetworkClient(conf, **opcoes)
-        self.storage = oci.core.BlockstorageClient(conf, **opcoes)
-        self.identity = oci.identity.IdentityClient(conf, **opcoes)
-        self.limits = oci.limits.LimitsClient(conf, **opcoes)
+        if clients is None:
+            conf = {"user": cfg.user, "tenancy": cfg.tenancy, "fingerprint": cfg.fingerprint,
+                    "key_content": cfg.private_key, "region": cfg.region}
+            oci.config.validate_config(conf)
+            opcoes = {"retry_strategy": oci.retry.NoneRetryStrategy(), "timeout": (10, 60)}
+            clients = type("Clientes", (), {
+                "compute": oci.core.ComputeClient(conf, **opcoes),
+                "network": oci.core.VirtualNetworkClient(conf, **opcoes),
+                "storage": oci.core.BlockstorageClient(conf, **opcoes),
+                "identity": oci.identity.IdentityClient(conf, **opcoes)})
+        self.compute, self.network = clients.compute, clients.network
+        self.storage, self.identity = clients.storage, clients.identity
 
     def _call(self, fn, *a, **k):
         try:
@@ -324,12 +414,21 @@ class OciGateway:
     def _all(self, fn, *a, **k):
         return self._call(self.oci.pagination.list_call_get_all_results, fn, *a, **k).data
 
+    def _escrita(self):
+        if self.cfg.dry_run:
+            raise RuntimeError("dry-run é somente leitura")
+
     def home_region(self):
         subs = self._all(self.identity.list_region_subscriptions, self.cfg.tenancy)
         return next((s.region_name for s in subs if s.is_home_region), "")
 
     def availability_domains(self):
         return [a.name for a in self._all(self.identity.list_availability_domains, self.cfg.compartment)]
+
+    def _compartments(self):
+        filhos = self._all(self.identity.list_compartments, self.cfg.tenancy,
+                           compartment_id_in_subtree=True, access_level="ACCESSIBLE")
+        return [self.cfg.tenancy] + [c.id for c in filhos if c.lifecycle_state == "ACTIVE"]
 
     def _inst(self, i):
         sc = i.shape_config
@@ -338,23 +437,30 @@ class OciGateway:
                 "memory": int(sc.memory_in_gbs) if sc else 0, "tags": dict(i.freeform_tags or {})}
 
     def find_instances(self, nome):
-        lista = self._all(self.compute.list_instances, self.cfg.compartment, display_name=nome)
-        return [self._inst(i) for i in lista if i.lifecycle_state in LIVE_STATES]
+        """Instâncias da automação: pelo nome ou pela tag de dono (sobrevive a renomear à mão)."""
+        lista = self._all(self.compute.list_instances, self.cfg.compartment)
+        return [self._inst(i) for i in lista if i.lifecycle_state not in DEAD_STATES
+                and (i.display_name == nome or (i.freeform_tags or {}).get(TAG_KEY) == TAG_VALUE)]
 
-    def _free(self, ad, limite):
-        r = self._call(self.limits.get_resource_availability, "compute", limite, self.cfg.tenancy,
-                       availability_domain=ad)
-        return r.data.available or 0
+    def a1_usage(self):
+        """OCPU e RAM de TODAS as instâncias A1 da conta, ligadas ou paradas. Não é o 'limite de serviço'."""
+        ocpus = memoria = 0
+        for comp in self._compartments():
+            for i in self._all(self.compute.list_instances, comp):
+                if i.shape.startswith("VM.Standard.A1") and i.lifecycle_state != "TERMINATED":
+                    sc = i.shape_config
+                    ocpus += int(sc.ocpus) if sc else MAX_OCPUS
+                    memoria += int(sc.memory_in_gbs) if sc else MAX_MEMORY_GB
+        return ocpus, memoria
 
-    def free_ocpus(self, ad):
-        return self._free(ad, "standard-a1-core-count")
-
-    def free_memory_gb(self, ad):
-        return self._free(ad, "standard-a1-memory-count")
-
-    def boot_volume_gb(self, ad):
-        vols = self._all(self.storage.list_boot_volumes, ad, self.cfg.compartment)
-        return sum(v.size_in_gbs or 0 for v in vols if v.lifecycle_state not in ("TERMINATING", "TERMINATED"))
+    def storage_gb(self):
+        """Boot volumes (inclusive soltos) + volumes de bloco de todos os compartimentos e ADs."""
+        total, ads = 0, self.availability_domains()
+        for comp in self._compartments():
+            volumes = [v for ad in ads for v in self._all(self.storage.list_boot_volumes, ad, comp)]
+            volumes += self._all(self.storage.list_volumes, comp)
+            total += sum(v.size_in_gbs or 0 for v in volumes if v.lifecycle_state != "TERMINATED")
+        return total
 
     def image_id(self):
         imgs = self._call(self.compute.list_images, self.cfg.compartment, operating_system="Canonical Ubuntu",
@@ -365,7 +471,45 @@ class OciGateway:
             raise ApiError(400, "ClientError", "imagem Ubuntu 24.04 aarch64 não encontrada")
         return imgs[0].id
 
+    def preflight(self):
+        """Só leitura: compartimento, sub-rede, imagem, shape e ADs. Não prova permissão de criar."""
+        problemas = []
+
+        def conferir(rotulo, fn):
+            try:
+                texto = fn()
+            except ApiError as e:
+                problemas.append(f"{rotulo}: {e.status} {e.code}")
+                return
+            if texto:
+                problemas.append(f"{rotulo}: {texto}")
+            else:
+                log(f"ok: {rotulo}")
+
+        def sub_rede():
+            s = self._call(self.network.get_subnet, self.cfg.subnet).data
+            if s.lifecycle_state != "AVAILABLE":
+                return f"estado {s.lifecycle_state}"
+            if s.prohibit_public_ip_on_vnic:
+                return "sub-rede privada (a VM precisa de IP público)"
+
+        def imagem_e_shape():
+            formas = self._all(self.compute.list_shapes, self.cfg.compartment, image_id=self.image_id())
+            if SHAPE not in [f.shape for f in formas]:
+                return "imagem não é compatível com o shape A1.Flex"
+
+        def dominios():
+            if not self.availability_domains():
+                return "nenhum Availability Domain"
+
+        conferir("compartimento", lambda: self._call(self.identity.get_compartment, self.cfg.compartment) and None)
+        conferir("sub-rede", sub_rede)
+        conferir("imagem Ubuntu 24.04 aarch64 e shape", imagem_e_shape)
+        conferir("availability domains", dominios)
+        return problemas
+
     def launch(self, ad, ocpus, memory, token):
+        self._escrita()
         m = self.oci.core.models
         detalhes = m.LaunchInstanceDetails(
             availability_domain=ad, compartment_id=self.cfg.compartment, display_name=self.cfg.name,
@@ -374,7 +518,7 @@ class OciGateway:
                                                            boot_volume_size_in_gbs=BOOT_VOLUME_GB),
             create_vnic_details=m.CreateVnicDetails(subnet_id=self.cfg.subnet, assign_public_ip=True),
             metadata={"ssh_authorized_keys": self.cfg.ssh_key},
-            freeform_tags={"gerenciado-por": "provision-a1"})
+            freeform_tags={TAG_KEY: TAG_VALUE})
         return self._inst(self._call(self.compute.launch_instance, detalhes, opc_retry_token=token).data)
 
     def get_instance(self, ocid):
@@ -387,18 +531,23 @@ class OciGateway:
         return self._call(self.network.get_vnic, atts[0].vnic_id).data.public_ip
 
     def mark_notified(self, ocid):
+        self._escrita()
         tags = {**self.get_instance(ocid)["tags"], "notificado": "sim"}
         self._call(self.compute.update_instance, ocid,
                    self.oci.core.models.UpdateInstanceDetails(freeform_tags=tags))
 
 
 def main():
+    env = os.environ
+    modo = mode_from_env(env)
+    if modo == OFF:
+        log("Provisionamento desabilitado (PROVISION_ENABLED não é 'true') e sem dry-run. Nada foi feito.")
+        return EXIT_OK
+    notify = make_notifier(env.get("DISCORD_WEBHOOK", ""), env.get("GITHUB_EVENT_NAME", ""), modo == DRY)
     try:
-        cfg = Config.from_env(os.environ)
+        cfg = Config.from_env(env)
     except ConfigError as e:
-        notify = make_notifier(os.environ.get("DISCORD_WEBHOOK", ""))
         return _critico(notify, f"configuração incompleta ({e})")
-    notify = make_notifier(os.environ.get("DISCORD_WEBHOOK", ""))
     try:
         gw = OciGateway(cfg)
     except Exception as e:
