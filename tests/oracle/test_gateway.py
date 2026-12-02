@@ -1,8 +1,11 @@
 """Testes do OciGateway com o SDK real da Oracle e clientes simulados (sem rede, sem criar nada).
 
+Toda chamada aos simulados é conferida contra a assinatura do cliente real do SDK.
+
 Precisam da biblioteca `oci` (pip install --require-hashes -r scripts/oracle/requirements.txt);
 sem ela, são pulados.
 """
+import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "oracle"))
 import provision as p  # noqa: E402
+from test_provision import EstadoFalso  # noqa: E402
 
 try:
     import oci
@@ -41,7 +45,8 @@ def pagina(paginas):
 
 
 def por_compartimento(mapa):
-    def f(comp, **kwargs):
+    def f(*args, **kwargs):
+        comp = args[0] if args else kwargs["compartment_id"]
         paginas = mapa.get(comp, [[]])
         i = int(kwargs.get("page", 0))
         return r(paginas[i], str(i + 1) if i + 1 < len(paginas) else None)
@@ -74,10 +79,34 @@ def mundo(instancias=None):
     return c
 
 
+class Assinado:
+    """Recusa, como o SDK, uma chamada que a assinatura do cliente real não aceita."""
+
+    def __init__(self, falso, real):
+        self.falso, self.real = falso, real
+
+    def __getattr__(self, nome):
+        assinatura = inspect.signature(getattr(self.real, nome))
+
+        def chamar(*args, **kwargs):
+            assinatura.bind(None, *args, **kwargs)
+            return getattr(self.falso, nome)(*args, **kwargs)
+
+        chamar.__name__ = nome
+        return chamar
+
+
+def assinados(c):
+    return NS(compute=Assinado(c.compute, oci.core.ComputeClient),
+              network=Assinado(c.network, oci.core.VirtualNetworkClient),
+              storage=Assinado(c.storage, oci.core.BlockstorageClient),
+              identity=Assinado(c.identity, oci.identity.IdentityClient))
+
+
 def gateway(clientes, **o):
     cfg = p.Config(region="sa-saopaulo-1", tenancy=TENANCY, compartment=COMP, subnet="ocid1.subnet.oc1..s",
                    ssh_key="ssh-ed25519 AAAA", enabled=True, **o)
-    return p.OciGateway(cfg, clients=clientes)
+    return p.OciGateway(cfg, clients=assinados(clientes))
 
 
 @unittest.skipIf(oci is None, "biblioteca oci não instalada")
@@ -117,22 +146,61 @@ class Leituras(unittest.TestCase):
         c = mundo({COMP: [[inst("a", "x", "RUNNING", ocpus=None)]]})
         self.assertEqual(gateway(c).a1_usage(), (p.MAX_OCPUS, p.MAX_MEMORY_GB))
 
-    def test_compartimento_apagado_fica_fora_da_lista(self):
+    def test_inventario_pede_todos_os_compartimentos_e_so_ignora_os_apagados(self):
         c = mundo()
         c.identity.list_compartments = pagina([[NS(id=COMP, lifecycle_state="ACTIVE"),
                                                NS(id=FILHO, lifecycle_state="ACTIVE"),
-                                               NS(id="ocid1.compartment.oc1..velho", lifecycle_state="DELETED")]])
-        self.assertEqual(gateway(c)._compartments(), [TENANCY, COMP, FILHO])
+                                               NS(id="saindo", lifecycle_state="DELETING"),
+                                               NS(id="velho", lifecycle_state="DELETED")]])
+        self.assertEqual(gateway(c)._compartments(), [TENANCY, COMP, FILHO, "saindo"])
         kwargs = c.identity.list_compartments.call_args.kwargs
         self.assertTrue(kwargs["compartment_id_in_subtree"])
-        self.assertEqual(kwargs["access_level"], "ACCESSIBLE")
+        self.assertEqual(kwargs["access_level"], "ANY")
 
     def test_armazenamento_soma_boot_soltos_e_blocos_e_ignora_apagados(self):
         c = mundo()
-        c.storage.list_boot_volumes = listagem(lambda ad, comp, **k: r(
-            {TENANCY: [vol(47)], FILHO: [vol(50), vol(50, "TERMINATED")]}.get(comp, [])))
+        c.storage.list_boot_volumes = por_compartimento(
+            {TENANCY: [[vol(47)]], FILHO: [[vol(50), vol(50, "TERMINATED")]]})
         c.storage.list_volumes = por_compartimento({COMP: [[vol(100)]], FILHO: [[vol(10, "TERMINATED")]]})
         self.assertEqual(gateway(c).storage_gb(), 47 + 50 + 100)
+        self.assertEqual(c.storage.list_boot_volumes.call_args_list[0].kwargs,
+                         {"availability_domain": "AD-1", "compartment_id": TENANCY})
+        self.assertEqual(c.storage.list_volumes.call_args_list[0].kwargs, {"compartment_id": TENANCY})
+
+    def test_consumo_em_compartimento_em_exclusao_conta(self):
+        c = mundo({"saindo": [[inst("a", "x", "RUNNING", ocpus=1, mem=6)]]})
+        c.identity.list_compartments = pagina([[NS(id="saindo", lifecycle_state="DELETING")]])
+        c.storage.list_volumes = por_compartimento({"saindo": [[vol(180)]]})
+        self.assertEqual((gateway(c).a1_usage(), gateway(c).storage_gb()), ((1, 6), 180))
+
+    def test_volume_sem_tamanho_nao_conta_como_zero(self):
+        c = mundo()
+        c.storage.list_volumes = por_compartimento({COMP: [[vol(None)]]})
+        with self.assertRaises(p.ApiError):
+            gateway(c).storage_gb()
+
+    def test_volume_apagado_sem_tamanho_e_ignorado(self):
+        c = mundo()
+        c.storage.list_volumes = por_compartimento({COMP: [[vol(None, "TERMINATED"), vol(50)]]})
+        self.assertEqual(gateway(c).storage_gb(), 50)
+
+    def test_consumo_ilegivel_ou_desconhecido_bloqueia_a_criacao(self):
+        negado = oci.exceptions.ServiceError(404, "NotAuthorizedOrNotFound", {}, "x")
+        for volumes in (por_compartimento({COMP: [[vol(None)]]}), listagem(mock.Mock(side_effect=negado))):
+            c = mundo()
+            c.storage.list_volumes = volumes
+            gw = gateway(c)
+            self.assertEqual(p.run(gw.cfg, gw, lambda k, t: None, state=EstadoFalso(), sleep=lambda s: None),
+                             p.EXIT_CRITICAL)
+            c.compute.launch_instance.assert_not_called()
+
+    def test_imagem_e_lida_antes_do_pedido_e_nao_de_novo_dentro_dele(self):
+        c = mundo()
+        gw = gateway(c)
+        gw.preflight()
+        c.compute.list_images.side_effect = oci.exceptions.ConnectTimeout(Exception("t"))
+        c.compute.launch_instance.return_value = r(inst("novo", "gw2-a1", "PROVISIONING"))
+        self.assertEqual(gw.launch("AD-1", 2, 12, "t")["id"], "novo")
 
     def test_imagem_ubuntu_24_04_aarch64_mais_nova(self):
         c = mundo()
@@ -214,7 +282,7 @@ class Escritas(unittest.TestCase):
         cfg = p.Config(region="sa-saopaulo-1", tenancy=TENANCY, compartment=COMP, subnet="s",
                        ssh_key="ssh-ed25519 AAAA", dry_run=True)
         avisos = []
-        codigo = p.run(cfg, p.OciGateway(cfg, clients=c), lambda k, t: avisos.append(k), sleep=lambda s: None)
+        codigo = p.run(cfg, p.OciGateway(cfg, clients=assinados(c)), lambda k, t: avisos.append(k), state=EstadoFalso(), sleep=lambda s: None)
         self.assertEqual((codigo, avisos), (p.EXIT_OK, []))
         c.compute.launch_instance.assert_not_called()
         c.compute.update_instance.assert_not_called()
@@ -223,7 +291,7 @@ class Escritas(unittest.TestCase):
         c = mundo()
         cfg = p.Config(region="sa-saopaulo-1", tenancy=TENANCY, compartment=COMP, subnet="s",
                        ssh_key="ssh-ed25519 AAAA", dry_run=True)
-        self.assertEqual(p.run(cfg, p.OciGateway(cfg, clients=c), lambda k, t: None, sleep=lambda s: None),
+        self.assertEqual(p.run(cfg, p.OciGateway(cfg, clients=assinados(c)), lambda k, t: None, state=EstadoFalso(), sleep=lambda s: None),
                          p.EXIT_OK)
         c.compute.launch_instance.assert_not_called()
 
@@ -232,7 +300,7 @@ class Escritas(unittest.TestCase):
         c.compute.launch_instance.side_effect = oci.exceptions.ServiceError(
             500, "InternalError", {}, "Out of host capacity.")
         gw = gateway(c)
-        self.assertEqual(p.run(gw.cfg, gw, lambda k, t: None, sleep=lambda s: None), p.EXIT_OK)
+        self.assertEqual(p.run(gw.cfg, gw, lambda k, t: None, state=EstadoFalso(), sleep=lambda s: None), p.EXIT_OK)
         self.assertEqual(c.compute.launch_instance.call_count, 1)
         self.assertEqual(len(c.compute.launch_instance.call_args.kwargs["opc_retry_token"]), 40)
 

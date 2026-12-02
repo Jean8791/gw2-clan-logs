@@ -105,6 +105,31 @@ class GatewayFalso:
         self.instancias[0]["tags"]["notificado"] = "sim"
 
 
+class EstadoFalso:
+    """Imita a issue que anota o pedido em andamento. Sobrevive entre execuções."""
+
+    def __init__(self, pendente=None, erros=()):
+        self.pendente, self.erros, self.escritas = pendente, set(erros), []
+
+    def _falha(self, metodo):
+        if metodo in self.erros:
+            raise p.StateError(metodo)
+
+    def pending(self):
+        self._falha("pending")
+        return self.pendente
+
+    def mark(self):
+        self._falha("mark")
+        self.escritas.append("mark")
+        self.pendente = 7
+
+    def clear(self):
+        self._falha("clear")
+        self.escritas.append("clear")
+        self.pendente = None
+
+
 class GatewayProibido:
     def __getattr__(self, nome):
         raise AssertionError(f"não podia chamar a Oracle ({nome})")
@@ -124,11 +149,12 @@ def instancia(estado, **o):
 
 
 class Base(unittest.TestCase):
-    def executar(self, gw=None, **o):
+    def executar(self, gw=None, estado=None, agora=AGORA, **o):
         self.gw = gw or GatewayFalso()
+        self.estado = estado or EstadoFalso()
         self.avisos = []
-        self.codigo = p.run(cfg(**o), self.gw, lambda k, t: self.avisos.append((k, t)), sleep=lambda s: None,
-                            clock=lambda: AGORA)
+        self.codigo = p.run(cfg(**o), self.gw, lambda k, t: self.avisos.append((k, t)), state=self.estado,
+                            sleep=lambda s: None, clock=lambda: agora)
         return self.codigo
 
     def tipos(self):
@@ -154,7 +180,7 @@ class Ativacao(Base):
 
     def test_desabilitado_nao_toca_na_oracle_nem_avisa(self):
         avisos = []
-        codigo = p.run(cfg(enabled=False), GatewayProibido(), lambda k, t: avisos.append(k), sleep=lambda s: None)
+        codigo = p.run(cfg(enabled=False), GatewayProibido(), lambda k, t: avisos.append(k), state=EstadoFalso(), sleep=lambda s: None)
         self.assertEqual((codigo, avisos), (p.EXIT_OK, []))
 
     def test_dry_run_funciona_com_provisionamento_desabilitado(self):
@@ -243,7 +269,7 @@ class Sucesso(Base):
 
     def test_aviso_que_falha_nao_grava_tag_e_repete_depois(self):
         gw = GatewayFalso()
-        p.run(cfg(), gw, lambda k, t: False, sleep=lambda s: None)
+        p.run(cfg(), gw, lambda k, t: False, state=EstadoFalso(), sleep=lambda s: None)
         self.assertEqual(gw.marcadas, [])
         self.executar(gw)
         self.assertEqual(self.tipos(), ["sucesso"])
@@ -326,11 +352,11 @@ class ConsistenciaEventual(Base):
     def test_reconciliacao_espera_entre_as_leituras(self):
         gw = GatewayFalso(launch_erros=[p.NetworkError("timeout")])
         esperas = []
-        p.run(cfg(), gw, lambda k, t: None, sleep=esperas.append, clock=lambda: AGORA)
+        p.run(cfg(), gw, lambda k, t: None, state=EstadoFalso(), sleep=esperas.append, clock=lambda: AGORA)
         self.assertEqual(esperas.count(p.RECONCILE_WAIT), p.RECONCILE_TRIES - 1)
 
     def test_repetir_na_mesma_janela_usa_o_mesmo_token_e_na_seguinte_outro(self):
-        gw = GatewayFalso(launch_erros=[p.NetworkError("t"), erro(500, *CAPACIDADE)])
+        gw = GatewayFalso(launch_erros=[erro(500, *CAPACIDADE)] * 2)
         self.executar(gw)
         self.executar(gw)
         self.assertEqual(len(gw.launches), 2)
@@ -342,6 +368,200 @@ class ConsistenciaEventual(Base):
         base = p.retry_token(cfg(), "AD-1", 2, 12, AGORA)
         self.assertNotEqual(base, p.retry_token(cfg(), "AD-1", 1, 6, AGORA))
         self.assertNotEqual(base, p.retry_token(cfg(), "AD-2", 2, 12, AGORA))
+
+
+class PedidoPendente(Base):
+    DEPOIS = datetime(2026, 12, 2, 9, 40, tzinfo=timezone.utc)  # outra janela de token
+
+    def test_inconclusivo_bloqueia_as_execucoes_seguintes_enquanto_a_vm_nao_aparece(self):
+        for falha in (p.NetworkError("timeout"), erro(502, "BadGateway"), erro(409, "InvalidatedRetryToken")):
+            with self.subTest(falha=str(falha)):
+                gw, estado = GatewayFalso(launch_erros=[falha]), EstadoFalso()
+                self.assertEqual(self.executar(gw, estado), p.EXIT_INCONCLUSIVE)
+                self.assertIsNotNone(estado.pendente)
+                for _ in range(2):
+                    self.assertEqual(self.executar(gw, estado, agora=self.DEPOIS), p.EXIT_CRITICAL)
+                    self.assertEqual(self.tipos(), ["critico"])
+                    self.assertIn("#7", self.avisos[0][1])
+                self.assertEqual(len(gw.launches), 1)
+
+    def test_anota_antes_de_pedir(self):
+        gw, estado = GatewayFalso(), EstadoFalso()
+        gw.launch = mock.Mock(side_effect=RuntimeError("o processo morreu no meio do pedido"))
+        with self.assertRaises(RuntimeError):
+            self.executar(gw, estado)
+        self.assertEqual(estado.escritas, ["mark"])
+
+    def test_resposta_definitiva_libera(self):
+        for falhas in ([erro(500, *CAPACIDADE)], [erro(429, "TooManyRequests")], [erro(400, "LimitExceeded")],
+                       [erro(401, "NotAuthenticated")], [erro(400, "InvalidParameter")], []):
+            with self.subTest(falhas=[str(f) for f in falhas]):
+                estado = EstadoFalso()
+                self.executar(GatewayFalso(launch_erros=list(falhas)), estado)
+                self.assertIsNone(estado.pendente)
+                self.assertEqual(estado.escritas, ["mark", "clear"])
+
+    def test_vm_que_aparece_depois_resolve_a_pendencia_sem_novo_pedido(self):
+        estado = EstadoFalso(pendente=7)
+        self.assertEqual(self.executar(GatewayFalso(instancias=[instancia("RUNNING")]), estado), p.EXIT_OK)
+        self.assertEqual((self.gw.launches, estado.pendente), ([], None))
+
+    def test_reconciliacao_que_acha_a_vm_libera(self):
+        estado = EstadoFalso()
+        self.executar(GatewayFalso(launch_erros=[p.NetworkError("t")], criar_ao_falhar=True), estado)
+        self.assertIsNone(estado.pendente)
+
+    def test_sem_conseguir_ler_ou_gravar_a_anotacao_nao_pede(self):
+        for metodo in ("pending", "mark"):
+            with self.subTest(metodo=metodo):
+                self.assertEqual(self.executar(estado=EstadoFalso(erros=[metodo])), p.EXIT_CRITICAL)
+                self.assertEqual((self.gw.launches, self.tipos()), ([], ["critico"]))
+
+    def test_falha_ao_liberar_para_a_execucao_e_segue_bloqueado(self):
+        gw = GatewayFalso(ads=["AD-1", "AD-2"], launch_erros=[erro(500, *CAPACIDADE)])
+        estado = EstadoFalso(erros=["clear"])
+        self.assertEqual(self.executar(gw, estado), p.EXIT_CRITICAL)
+        self.assertEqual((len(gw.launches), estado.pendente), (1, 7))
+
+    def test_dry_run_acusa_a_pendencia_sem_gravar(self):
+        for instancias in ([], [instancia("RUNNING")]):
+            estado = EstadoFalso(pendente=7)
+            codigo = self.executar(GatewayFalso(instancias=instancias), estado, dry_run=True)
+            self.assertEqual(codigo, p.EXIT_OK if instancias else p.EXIT_CRITICAL)
+            self.assertEqual((estado.escritas, self.gw.launches, self.avisos), ([], [], []))
+
+    def test_reconciliacao_com_varias_instancias_e_critica_e_continua_pendente(self):
+        gw, estado = GatewayFalso(), EstadoFalso()
+
+        def criar_duas(*args):
+            gw.instancias += [instancia("RUNNING"), instancia("RUNNING", id="outra")]
+            raise p.NetworkError("timeout")
+
+        gw.launch = criar_duas
+        self.assertEqual(self.executar(gw, estado), p.EXIT_CRITICAL)
+        self.assertEqual((self.tipos(), estado.pendente, gw.escritas), (["critico"], 7, []))
+
+
+    def test_falha_de_leitura_na_reconciliacao_segue_tentando_e_sai_inconclusivo(self):
+        for falha in (p.NetworkError("sem rede"), erro(429, "TooManyRequests")):
+            with self.subTest(falha=str(falha)):
+                gw, estado = GatewayFalso(), EstadoFalso()
+
+                def sem_resposta(*args):
+                    gw.erros["find_instances"] = falha
+                    raise p.NetworkError("timeout")
+
+                gw.launch = sem_resposta
+                esperas = []
+                codigo = p.run(cfg(), gw, lambda k, t: None, state=estado, sleep=esperas.append, clock=lambda: AGORA)
+                self.assertEqual((codigo, estado.pendente), (p.EXIT_INCONCLUSIVE, 7))
+                self.assertEqual(esperas.count(p.RECONCILE_WAIT), p.RECONCILE_TRIES - 1)
+
+    def test_falha_ao_liberar_com_a_vm_criada_ainda_espera_e_avisa(self):
+        for gw in (GatewayFalso(), GatewayFalso(launch_erros=[p.NetworkError("t")], criar_ao_falhar=True)):
+            estado = EstadoFalso(erros=["clear"])
+            self.assertEqual(self.executar(gw, estado), p.EXIT_OK)
+            self.assertEqual((self.tipos(), estado.pendente), (["sucesso"], 7))
+
+
+    def test_issue_indisponivel_nao_impede_o_aviso_de_vm_que_ja_existe(self):
+        for metodo in ("pending", "clear"):
+            with self.subTest(metodo=metodo):
+                gw = GatewayFalso(instancias=[instancia("RUNNING", tags={p.TAG_KEY: p.TAG_VALUE})])
+                self.assertEqual(self.executar(gw, EstadoFalso(pendente=7, erros=[metodo])), p.EXIT_OK)
+                self.assertEqual((self.tipos(), gw.launches), (["sucesso"], []))
+
+    def test_vm_existente_sem_pendencia_nao_grava_na_issue(self):
+        self.executar(GatewayFalso(instancias=[instancia("RUNNING")]))
+        self.assertEqual(self.estado.escritas, [])
+
+    def test_log_da_reconciliacao_nao_mostra_a_mensagem_da_oracle(self):
+        gw = GatewayFalso()
+
+        def sem_resposta(*args):
+            gw.erros["find_instances"] = erro(500, "InternalError", "conta fulano em 203.0.113.9")
+            raise p.NetworkError("timeout")
+
+        gw.launch = sem_resposta
+        with mock.patch.object(p, "log") as registro:
+            self.executar(gw)
+        saida = " ".join(str(c.args[0]) for c in registro.call_args_list)
+        self.assertIn("500 InternalError", saida)
+        self.assertNotIn("fulano", saida)
+        self.assertNotIn("203.0.113.9", saida)
+
+
+class IpPublicoIlegivel(Base):
+    def test_vm_criada_e_avisada_mesmo_sem_conseguir_ler_o_ip(self):
+        for falha in (p.NetworkError("sem rede"), erro(404, "NotAuthorizedOrNotFound")):
+            with self.subTest(falha=str(falha)):
+                gw = GatewayFalso()
+                gw.public_ip = mock.Mock(side_effect=falha)
+                self.assertEqual(self.executar(gw, notify_ip=True), p.EXIT_OK)
+                self.assertEqual((self.tipos(), gw.marcadas), (["sucesso"], [OCID_FALSO]))
+                self.assertNotIn("IP público", self.avisos[0][1])
+
+
+class IssueDeEstado(unittest.TestCase):
+    def github(self, issues):
+        self.chamadas = []
+
+        def send(token, method, path, body=None):
+            self.chamadas.append((method, path, body))
+            if method == "GET":
+                pagina = int(path.rsplit("page=", 1)[1])
+                return issues[(pagina - 1) * 100:pagina * 100]
+            return {"number": 99}
+
+        return p.IssueState("dono/repo", "token-falso", send=send)
+
+    def issue(self, numero, corpo, **o):
+        return {"number": numero, "title": p.STATE_TITLE, "body": corpo, **o}
+
+    def escritas(self):
+        return [(m, path) for m, path, _ in self.chamadas if m != "GET"]
+
+    def test_sem_issue_esta_livre_e_a_primeira_anotacao_cria_e_libera_a_mesma(self):
+        estado = self.github([])
+        self.assertIsNone(estado.pending())
+        estado.mark()
+        estado.clear()
+        self.assertEqual(self.escritas(), [("POST", "/repos/dono/repo/issues"),
+                                           ("PATCH", "/repos/dono/repo/issues/99")])
+        self.assertTrue(self.chamadas[-2][2]["body"].startswith(p.PENDING))
+        self.assertTrue(self.chamadas[-1][2]["body"].startswith(p.FREE))
+
+    def test_reaproveita_a_issue_livre(self):
+        estado = self.github([self.issue(3, p.FREE)])
+        self.assertIsNone(estado.pending())
+        estado.mark()
+        self.assertEqual(self.escritas(), [("PATCH", "/repos/dono/repo/issues/3")])
+
+    def test_pendente_ou_corpo_irreconhecivel_bloqueia(self):
+        for corpo in (p.PENDING, "editado à mão", "", None):
+            self.assertEqual(self.github([self.issue(3, corpo)]).pending(), 3, corpo)
+
+    def test_pede_so_issues_abertas_do_bot(self):
+        self.github([]).pending()
+        caminho = self.chamadas[0][1]
+        self.assertIn("state=open", caminho)
+        self.assertIn("creator=github-actions%5Bbot%5D", caminho)
+
+    def test_ignora_outros_titulos_e_pull_requests_e_le_todas_as_paginas(self):
+        outras = [{"number": n, "title": "outra", "body": ""} for n in range(100)]
+        outras.append(self.issue(1, p.PENDING, pull_request={}))
+        self.assertIsNone(self.github(list(outras)).pending())
+        self.assertEqual(self.github(outras + [self.issue(5, p.PENDING)]).pending(), 5)
+
+    def test_erro_de_http_vira_state_error(self):
+        with mock.patch.object(p, "_abrir", side_effect=OSError("fora")):
+            with self.assertRaises(p.StateError):
+                p.IssueState("dono/repo", "token-falso").pending()
+
+    def test_workflow_da_o_token_so_com_leitura_e_issues(self):
+        wf = (RAIZ / ".github" / "workflows" / "provision-oracle-ampere.yml").read_text()
+        self.assertIn("permissions:\n  contents: read\n  issues: write #", wf)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", wf)
 
 
 class ErrosCriticos(Base):
@@ -471,12 +691,12 @@ class Discord(unittest.TestCase):
     def test_falha_do_webhook_nao_derruba(self):
         with mock.patch.object(p, "_abrir", side_effect=OSError("fora")):
             self.assertFalse(p.post_discord(self.URL, "oi"))
-            self.assertEqual(p.run(cfg(), GatewayFalso(), p.make_notifier(self.URL), sleep=lambda s: None),
+            self.assertEqual(p.run(cfg(), GatewayFalso(), p.make_notifier(self.URL), state=EstadoFalso(), sleep=lambda s: None),
                              p.EXIT_OK)
 
     def test_discord_e_opcional(self):
         gw = GatewayFalso()
-        self.assertEqual(p.run(cfg(), gw, p.make_notifier(""), sleep=lambda s: None), p.EXIT_OK)
+        self.assertEqual(p.run(cfg(), gw, p.make_notifier(""), state=EstadoFalso(), sleep=lambda s: None), p.EXIT_OK)
         self.assertEqual(gw.marcadas, [OCID_FALSO])
 
     def test_critico_agendado_so_uma_vez_por_dia(self):

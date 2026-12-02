@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  issues: write # só para a issue que anota o pedido em andamento (impede pedido repetido)
 
 concurrency:
   group: provision-oracle-ampere
@@ -51,4 +52,5 @@ jobs:
           ALLOW_FALLBACK: ${{ vars.ALLOW_FALLBACK }}
           NOTIFY_PUBLIC_IP: ${{ vars.NOTIFY_PUBLIC_IP }}
           DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/oracle/provision.py

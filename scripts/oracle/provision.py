@@ -30,6 +30,9 @@ POLL_SECONDS, POLL_LIMIT_SECONDS = 15, 300
 RECONCILE_TRIES, RECONCILE_WAIT = 4, 20
 EXIT_OK, EXIT_CRITICAL, EXIT_INCONCLUSIVE = 0, 1, 2
 OFF, DRY, REAL = "desligado", "dry-run", "real"
+BOT = "github-actions[bot]"
+STATE_TITLE = "provision-a1: pedido de criação na Oracle (feche esta issue para liberar)"
+FREE, PENDING = "estado: livre", "estado: pendente"
 
 CAPACITY, LIMIT, AUTH, PERMISSION, CONFIG, RATE, INCONCLUSIVE = (
     "capacity", "limit", "auth", "permission", "config", "rate", "inconclusive")
@@ -49,6 +52,10 @@ class NetworkError(Exception):
 
 class ConfigError(Exception):
     pass
+
+
+class StateError(Exception):
+    """Não deu para ler ou gravar a anotação do pedido em andamento."""
 
 
 def redact(text):
@@ -132,8 +139,8 @@ def classify(err):
 def retry_token(cfg, ad, ocpus, memory, agora):
     """Estável por janela de 30 min: repetir um pedido inconclusivo na mesma janela devolve a VM já
     criada em vez de criar outra. Janela curta de propósito: um token "queimado" por falha de capacidade
-    (caso que a Oracle não documenta) ou uma VM já apagada não travam as execuções seguintes, que
-    verificam a lista de instâncias antes de qualquer novo pedido."""
+    (caso que a Oracle não documenta) ou uma VM já apagada não travam as execuções seguintes. Entre
+    execuções, quem impede a duplicata é a anotação do pedido (IssueState) e a lista de instâncias."""
     janela = f"{agora:%Y%m%d%H}{agora.minute // 30}"
     return hashlib.sha256(f"{cfg.compartment}|{cfg.name}|{ad}|{ocpus}|{memory}|{janela}".encode()).hexdigest()[:40]
 
@@ -209,16 +216,75 @@ def success_text(cfg, inst, ip):
     return "\n".join(linhas)
 
 
+# ---------- anotação do pedido em andamento ----------
+
+def _github(token, method, path, body=None):
+    req = urllib.request.Request(
+        "https://api.github.com" + path, method=method, data=json.dumps(body).encode() if body else None,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json", "User-Agent": "provision-a1"})
+    try:
+        with _abrir(req) as resposta:
+            return json.load(resposta)
+    except Exception as e:  # sem a anotação nada é pedido, então todo erro bloqueia
+        raise StateError(f"GitHub {method}: {type(e).__name__} {getattr(e, 'code', '')}".strip()) from None
+
+
+class IssueState:
+    """A Oracle pode demorar a listar uma VM criada por um pedido sem resposta. Por isso o pedido é
+    anotado numa issue ANTES de sair e só é liberado com resposta definitiva ou com a VM visível.
+    Só valem issues abertas pelo bot (o repositório é público); fechar a issue libera à mão."""
+
+    def __init__(self, repo, token, send=_github):
+        self.repo, self.token, self.send = repo, token, send
+        self.numero = None
+
+    def _issues(self):
+        pagina = 1
+        while True:
+            lote = self.send(self.token, "GET", f"/repos/{self.repo}/issues?state=open&per_page=100"
+                             f"&creator={urllib.parse.quote(BOT)}&page={pagina}")
+            yield from (i for i in lote if i["title"] == STATE_TITLE and "pull_request" not in i)
+            if len(lote) < 100:
+                return
+            pagina += 1
+
+    def pending(self):
+        """Número da issue com pedido pendente, ou None. Corpo irreconhecível conta como pendente."""
+        for issue in self._issues():
+            self.numero = issue["number"]
+            if not (issue["body"] or "").startswith(FREE):
+                return self.numero
+        return None
+
+    def _gravar(self, estado):
+        corpo = (f"{estado}\n\nAtualizado em {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC pelo workflow. "
+                 "Pendente e sem VM: confira no console da Oracle que nada foi criado e feche esta issue.")
+        if self.numero:
+            self.send(self.token, "PATCH", f"/repos/{self.repo}/issues/{self.numero}", {"body": corpo})
+        else:
+            self.numero = self.send(self.token, "POST", f"/repos/{self.repo}/issues",
+                                    {"title": STATE_TITLE, "body": corpo})["number"]
+
+    def mark(self):
+        self._gravar(PENDING)
+
+    def clear(self):
+        self._gravar(FREE)
+
+
 # ---------- fluxo ----------
 
-def run(cfg, gw, notify, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc)):
+def run(cfg, gw, notify, *, state, sleep=time.sleep, clock=lambda: datetime.now(timezone.utc)):
     if cfg.dry_run:
         notify = _so_log
     elif not cfg.enabled:
         log("Provisionamento desabilitado (PROVISION_ENABLED não é 'true'). Nada foi feito.")
         return EXIT_OK
     try:
-        return _run(cfg, gw, notify, sleep, clock)
+        return _run(cfg, gw, notify, state, sleep, clock)
+    except StateError as e:
+        return _critico(notify, f"não consegui ler ou gravar a anotação do pedido ({e}); nada novo é pedido")
     except NetworkError as e:
         log(f"Rede/timeout ({e}). Nada foi criado nesta execução; a próxima reconcilia.")
         return EXIT_OK
@@ -249,7 +315,7 @@ def _tratar(notify, categoria, e):
     return EXIT_INCONCLUSIVE
 
 
-def _run(cfg, gw, notify, sleep, clock):
+def _run(cfg, gw, notify, state, sleep, clock):
     if gw.home_region() != cfg.region:
         return _critico(notify, "OCI_REGION não é a região principal da conta (Always Free só nela)")
 
@@ -259,9 +325,15 @@ def _run(cfg, gw, notify, sleep, clock):
 
     existentes = gw.find_instances(cfg.name)
     if len(existentes) > 1:
-        return _critico(notify, "há mais de uma instância da automação; nada será criado")
+        return _varias(notify)
     if existentes:
+        if not cfg.dry_run:
+            _liberar_com_vm(state, so_se_pendente=True)
         return _existente(cfg, gw, notify, existentes[0])
+    pendente = state.pending()  # só importa sem VM: a anotação existe para impedir um novo pedido
+    if pendente:
+        return _critico(notify, f"um pedido anterior ficou sem resposta conclusiva (issue #{pendente}) e nenhuma "
+                                "VM apareceu; nada será criado. Confira o console e feche a issue para liberar")
 
     ads = [cfg.availability_domain] if cfg.availability_domain else gw.availability_domains()
     if not ads:
@@ -270,9 +342,9 @@ def _run(cfg, gw, notify, sleep, clock):
     try:
         ocpus_usadas, memoria_usada = gw.a1_usage()
         armazenado = gw.storage_gb()
-    except ApiError:
-        return _critico(notify, "não consegui medir o consumo gratuito da conta (falta leitura em todos os "
-                                "compartimentos); criação bloqueada")
+    except ApiError as e:
+        return _critico(notify, f"não consegui medir todo o consumo gratuito da conta ({e.status} {e.code}); "
+                                "criação bloqueada")
     if armazenado + BOOT_VOLUME_GB > STORAGE_TOTAL_GB:
         return _critico(notify, f"{armazenado} GB em volumes + {BOOT_VOLUME_GB} GB passariam de "
                                 f"{STORAGE_TOTAL_GB} GB gratuitos")
@@ -288,12 +360,16 @@ def _run(cfg, gw, notify, sleep, clock):
 
     for i, (ocpus, memory) in enumerate(tentativas):
         for ad in ads:
+            state.mark()
             try:
                 inst = gw.launch(ad, ocpus, memory, retry_token(cfg, ad, ocpus, memory, clock()))
             except NetworkError:
-                return _inconclusivo(cfg, gw, notify, sleep)
+                return _inconclusivo(cfg, gw, notify, state, sleep)
             except ApiError as e:
                 categoria = classify(e)
+                if categoria == INCONCLUSIVE:
+                    return _inconclusivo(cfg, gw, notify, state, sleep)
+                state.clear()  # as demais categorias são recusas: a Oracle não criou
                 if categoria == CAPACITY:
                     log(f"Sem capacidade para {ocpus} OCPU/{memory} GB. Próxima combinação.")
                     sleep(2)
@@ -301,25 +377,45 @@ def _run(cfg, gw, notify, sleep, clock):
                 if categoria == CONFIG and i > 0:
                     log(f"A Oracle recusou {ocpus} OCPU/{memory} GB; indo para a próxima.")
                     break
-                if categoria == INCONCLUSIVE:
-                    return _inconclusivo(cfg, gw, notify, sleep)
                 return _tratar(notify, categoria, e)
             log(f"Pedido de criação aceito ({ocpus} OCPU/{memory} GB). Aguardando a VM ligar.")
+            _liberar_com_vm(state)
             return _aguardar(cfg, gw, notify, inst, sleep)
     log("Sem capacidade agora. Tenta na próxima execução.")
     return EXIT_OK
 
 
-def _inconclusivo(cfg, gw, notify, sleep):
+def _varias(notify):
+    return _critico(notify, "há mais de uma instância da automação; nada será criado")
+
+
+def _liberar_com_vm(state, so_se_pendente=False):
+    """Com a VM criada, falha na anotação não pode impedir a espera nem o aviso."""
+    try:
+        if not so_se_pendente or state.pending():
+            state.clear()
+    except StateError as e:
+        log(f"A VM existe, mas não liberei a anotação ({e}); a próxima execução tenta de novo.")
+
+
+def _inconclusivo(cfg, gw, notify, state, sleep):
     """O pedido pode ter criado a VM. Nada novo é pedido antes de olhar a Oracle de novo."""
     log("Resposta inconclusiva ao pedido de criação. Reconciliando antes de qualquer nova tentativa.")
     for tentativa in range(RECONCILE_TRIES):
-        achadas = gw.find_instances(cfg.name)
+        try:
+            achadas = gw.find_instances(cfg.name)
+        except (NetworkError, ApiError) as e:
+            motivo = f"{e.status} {e.code}" if isinstance(e, ApiError) else e  # sem a mensagem: o log é público
+            log(f"Não consegui ler as instâncias na reconciliação ({motivo}).")
+            achadas = []
+        if len(achadas) > 1:
+            return _varias(notify)
         if achadas:
+            _liberar_com_vm(state)
             return _aguardar(cfg, gw, notify, achadas[0], sleep)
         if tentativa < RECONCILE_TRIES - 1:
             sleep(RECONCILE_WAIT)
-    log("A instância não apareceu. A próxima execução lê a lista de novo antes de qualquer pedido.")
+    log("A instância não apareceu. O pedido fica anotado como pendente: nada novo será pedido.")
     return EXIT_INCONCLUSIVE
 
 
@@ -352,11 +448,19 @@ def _problemas(inst):
     return achados
 
 
+def _ip_publico(gw, ocid):
+    try:
+        return gw.public_ip(ocid)
+    except (NetworkError, ApiError):
+        log("Não consegui ler o IP público; o aviso sai sem ele.")
+        return None
+
+
 def _concluir(cfg, gw, notify, inst):
     achados = _problemas(inst)
     if achados:
         return _critico(notify, "instância fora da configuração gratuita: " + "; ".join(achados))
-    ip = gw.public_ip(inst["id"]) if cfg.notify_ip else None
+    ip = _ip_publico(gw, inst["id"]) if cfg.notify_ip else None
     if notify("sucesso", success_text(cfg, inst, ip)) is False:
         log("Aviso não enviado; a tag 'notificado' fica sem gravar para avisar na próxima execução.")
         return EXIT_OK
@@ -400,6 +504,7 @@ class OciGateway:
                 "identity": oci.identity.IdentityClient(conf, **opcoes)})
         self.compute, self.network = clients.compute, clients.network
         self.storage, self.identity = clients.storage, clients.identity
+        self._imagem = None
 
     def _call(self, fn, *a, **k):
         try:
@@ -428,8 +533,9 @@ class OciGateway:
 
     def _compartments(self):
         filhos = self._all(self.identity.list_compartments, self.cfg.tenancy,
-                           compartment_id_in_subtree=True, access_level="ACCESSIBLE")
-        return [self.cfg.tenancy] + [c.id for c in filhos if c.lifecycle_state == "ACTIVE"]
+                           compartment_id_in_subtree=True, access_level="ANY")
+        # ANY: lista até o que não posso ler, para a leitura falhar em vez de o consumo sumir da soma
+        return [self.cfg.tenancy] + [c.id for c in filhos if c.lifecycle_state != "DELETED"]
 
     def _inst(self, i):
         sc = i.shape_config
@@ -458,12 +564,21 @@ class OciGateway:
         """Boot volumes (inclusive soltos) + volumes de bloco de todos os compartimentos e ADs."""
         total, ads = 0, self.availability_domains()
         for comp in self._compartments():
-            volumes = [v for ad in ads for v in self._all(self.storage.list_boot_volumes, ad, comp)]
-            volumes += self._all(self.storage.list_volumes, comp)
-            total += sum(v.size_in_gbs or 0 for v in volumes if v.lifecycle_state != "TERMINATED")
+            volumes = [v for ad in ads for v in self._all(
+                self.storage.list_boot_volumes, availability_domain=ad, compartment_id=comp)]
+            volumes += self._all(self.storage.list_volumes, compartment_id=comp)
+            vivos = [v for v in volumes if v.lifecycle_state != "TERMINATED"]
+            if any(v.size_in_gbs is None for v in vivos):
+                raise ApiError(400, "ConsumoDesconhecido", "volume sem tamanho informado")
+            total += sum(v.size_in_gbs for v in vivos)
         return total
 
     def image_id(self):
+        """Lida na pré-verificação e guardada: o pedido de criação não pode falhar numa leitura."""
+        self._imagem = self._imagem or self._buscar_imagem()
+        return self._imagem
+
+    def _buscar_imagem(self):
         imgs = self._call(self.compute.list_images, self.cfg.compartment, operating_system="Canonical Ubuntu",
                           operating_system_version="24.04", shape=SHAPE, sort_by="TIMECREATED",
                           sort_order="DESC").data
@@ -549,11 +664,12 @@ def main():
         cfg = Config.from_env(env)
     except ConfigError as e:
         return _critico(notify, f"configuração incompleta ({e})")
+    state = IssueState(env.get("GITHUB_REPOSITORY", ""), env.get("GITHUB_TOKEN", ""))
     try:
         gw = OciGateway(cfg)
     except Exception as e:
         return _critico(notify, f"não foi possível iniciar o cliente Oracle ({type(e).__name__})")
-    return run(cfg, gw, notify)
+    return run(cfg, gw, notify, state=state)
 
 
 if __name__ == "__main__":
