@@ -39,7 +39,7 @@ cron (minutos 17 e 47) ──► workflow (PROVISION_ENABLED=true?) ──► pr
 ### Duplicidade e consistência eventual
 - **Dono da VM:** a VM criada recebe a tag `gerenciado-por=provision-a1`. A automação a reconhece pela tag **ou** pelo nome, então renomear à mão não libera uma segunda criação. Mais de uma VM da automação é erro crítico.
 - **Pedido em andamento (issue):** antes de cada `LaunchInstance` o workflow grava `estado: pendente` numa issue aberta pelo `github-actions[bot]` com o título `provision-a1: pedido de criação na Oracle (feche esta issue para liberar)`. Ela volta a `estado: livre` só quando a Oracle recusa o pedido em definitivo ou quando a VM aparece na listagem. **Um `LaunchInstance` aceito não basta:** a listagem pode atrasar, então o pedido segue pendente até a VM ser vista nela, na mesma execução ou numa seguinte. **Enquanto estiver pendente e sem VM visível, nenhum pedido novo sai** (job vermelho). Se a issue não puder ser lida ou gravada, nada é pedido; com a VM já visível, essa falha não impede o aviso. Issues de outros autores são ignoradas. A primeira criação da issue notifica quem acompanha o repositório; as edições do corpo não.
-- **Liberar à mão:** confira no console da Oracle (*Compute > Instances*, no compartimento `gw2-a1`, e os *Boot volumes*) que nada foi criado e **feche a issue**. A próxima execução abre outra quando for pedir. Se a Oracle aceitar o pedido e encerrar a VM antes de ela ser vista na listagem, a issue também fica pendente até você fechá-la.
+- **Liberar à mão:** confira no console da Oracle (*Compute > Instances*, no compartimento `gw2-a1`, e os *Boot volumes*) que **não há VM ativa nem em criação, nem boot volume sobrando**, e só então **feche a issue**. A próxima execução abre outra quando for pedir. Vale também quando a Oracle aceitou o pedido e encerrou a VM antes de ela ser vista na listagem: a issue fica pendente até você fechá-la.
 - **Token (`opc-retry-token`):** a Oracle o descreve como forma de repetir um pedido após timeout ou erro de servidor sem executá-lo duas vezes, válido por 24 h e invalidável por operações conflitantes. A Oracle **não documenta** o comportamento do token depois de uma falha de capacidade nem de uma VM apagada. Por isso o token é **estável por janela de 30 minutos** (para a mesma combinação compartimento, nome, AD, OCPU, RAM): repetir um pedido na mesma janela devolve a VM já criada em vez de criar outra, e um token "queimado" não trava as execuções seguintes. Entre janelas, a proteção é a issue do pedido em andamento e a leitura da lista de instâncias (tag/nome) no começo de cada execução.
 - **Resposta inconclusiva** nunca leva a outro pedido, nem na mesma execução nem nas seguintes. Mais de uma VM encontrada, inclusive na reconciliação, é erro crítico.
 
@@ -54,7 +54,7 @@ cron (minutos 17 e 47) ──► workflow (PROVISION_ENABLED=true?) ──► pr
 
 ### 1. Compartimento exclusivo e usuário IAM (Oracle)
 1. Crie o compartimento `gw2-a1` (filho do raiz), **separado do servidor em produção**, e nele uma VCN com sub-rede **pública** (portas 80/443/22 liberadas na security list). Assim as permissões de escrita nunca tocam a produção.
-2. Crie o grupo e o usuário `gha-provision` (sem senha de console, sem administrador) e gere a API key **no seu computador** (privada em arquivo 600 fora de repositório; só a pública vai para o console). Anote a *fingerprint*.
+2. Crie o grupo e o usuário `gha-provision` (sem senha de console, sem administrador; a Oracle exige um e-mail para criar o usuário) e gere a API key **no seu computador** (privada em arquivo 600 fora de repositório; só a pública vai para o console). Anote a *fingerprint*.
 3. Política sugerida (**valide no construtor de políticas e com o dry-run; não presuma que está completa**):
 ```
 # escrita: só no compartimento novo; sem apagar nada
@@ -65,10 +65,9 @@ allow group gha-provision to use volume-family in compartment gw2-a1
 allow group gha-provision to read instance-family in tenancy
 allow group gha-provision to read volume-family in tenancy
 allow group gha-provision to inspect compartments in tenancy
-allow group gha-provision to inspect availability-domains in tenancy
 allow group gha-provision to inspect tenancies in tenancy
 ```
-`inspect compartments in tenancy` é o que permite o `access_level=ANY`.
+`inspect compartments in tenancy` é o que permite o `access_level=ANY` e a listagem dos Availability Domains (não existe o tipo `availability-domains`: a Oracle recusa a política com *No permissions found*).
 
 Sem permissão de excluir instância, volume ou rede, e nada de escrita no compartimento da VM atual. Se a Oracle exigir `manage instance-family` para o `LaunchInstance`, a VM nova passa a poder ser apagada pela automação (a atual, não): mantenha o compartimento exclusivo e confira. Se a leitura tenancy-wide for negada, o script bloqueia a criação em vez de arriscar.
 
@@ -90,6 +89,7 @@ No canal: *Editar canal > Integrações > Webhooks > Novo webhook*. O script só
 
 ## Operar
 - **Testar sem criar:** *Actions > Provisionar Oracle Ampere A1 > Run workflow* com `dry_run` marcado. Funciona com `PROVISION_ENABLED` desligado. Lê: região principal, compartimento, sub-rede, imagem Ubuntu 24.04 aarch64, shape, ADs, consumo A1 e de volumes, e a issue do pedido. **Não escreve nada e não manda Discord.** O dry-run **não prova** que as permissões de criar estão certas: `INSTANCE_CREATE`, criação da VNIC/IP público, volume de boot e uso da imagem só se confirmam numa criação real (um erro 404/403 nela vira aviso crítico).
+- **Testar a trava (antes de ativar):** *Run workflow* com `testar_trava=gravar` e, depois de terminar, outra vez com `testar_trava=conferir`. A segunda precisa dizer "Teste OK". Usa uma issue própria (`provision-a1: teste da trava (pode fechar)`), não toca na Oracle nem na trava de verdade; feche a issue depois.
 - **Ativar:** crie a Variable `PROVISION_ENABLED=true`. **Parar:** apague a variável (ou *Disable workflow*).
 - **Acompanhar:** aba *Actions*; OCIDs aparecem como `ocid1.***`. Códigos de saída: 0 normal/sem vaga, 1 crítico (job vermelho e e-mail do GitHub), 2 resposta inconclusiva.
 - **Intervalo:** edite o `cron` do workflow (30 min = `17,47 * * * *`; 1 h = `17 * * * *`).
