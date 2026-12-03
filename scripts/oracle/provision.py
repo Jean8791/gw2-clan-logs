@@ -32,6 +32,7 @@ EXIT_OK, EXIT_CRITICAL, EXIT_INCONCLUSIVE = 0, 1, 2
 OFF, DRY, REAL = "desligado", "dry-run", "real"
 BOT = "github-actions[bot]"
 STATE_TITLE = "provision-a1: pedido de criação na Oracle (feche esta issue para liberar)"
+TEST_TITLE = "provision-a1: teste da trava (pode fechar)"
 FREE, PENDING = "estado: livre", "estado: pendente"
 
 CAPACITY, LIMIT, AUTH, PERMISSION, CONFIG, RATE, INCONCLUSIVE = (
@@ -235,8 +236,8 @@ class IssueState:
     anotado numa issue ANTES de sair e só é liberado com recusa definitiva ou com a VM na listagem.
     Só valem issues abertas pelo bot (o repositório é público); fechar a issue libera à mão."""
 
-    def __init__(self, repo, token, send=_github):
-        self.repo, self.token, self.send = repo, token, send
+    def __init__(self, repo, token, send=_github, title=STATE_TITLE):
+        self.repo, self.token, self.send, self.title = repo, token, send, title
         self.numero = None
 
     def _issues(self):
@@ -244,7 +245,7 @@ class IssueState:
         while True:
             lote = self.send(self.token, "GET", f"/repos/{self.repo}/issues?state=open&per_page=100"
                              f"&creator={urllib.parse.quote(BOT)}&page={pagina}")
-            yield from (i for i in lote if i["title"] == STATE_TITLE and "pull_request" not in i)
+            yield from (i for i in lote if i["title"] == self.title and "pull_request" not in i)
             if len(lote) < 100:
                 return
             pagina += 1
@@ -259,18 +260,37 @@ class IssueState:
 
     def _gravar(self, estado):
         corpo = (f"{estado}\n\nAtualizado em {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC pelo workflow. "
-                 "Pendente: só feche esta issue depois de confirmar no console da Oracle que nada foi criado.")
+                 "Pendente: só feche depois de confirmar no console que não há VM ativa nem em criação, nem boot volume sobrando.")
         if self.numero:
             self.send(self.token, "PATCH", f"/repos/{self.repo}/issues/{self.numero}", {"body": corpo})
         else:
             self.numero = self.send(self.token, "POST", f"/repos/{self.repo}/issues",
-                                    {"title": STATE_TITLE, "body": corpo})["number"]
+                                    {"title": self.title, "body": corpo})["number"]
 
     def mark(self):
         self._gravar(PENDING)
 
     def clear(self):
         self._gravar(FREE)
+
+
+def testar_trava(estado, etapa):
+    """Prova, no GitHub real e sem a Oracle, que uma execução enxerga o que a anterior anotou."""
+    try:
+        pendente = estado.pending()
+        if etapa == "gravar":
+            estado.mark()
+            log(f"Teste: anotação gravada na issue #{estado.numero}. Rode 'conferir' em outra execução.")
+            return EXIT_OK
+        if not pendente:
+            log("Teste FALHOU: a anotação da execução anterior não foi encontrada.")
+            return EXIT_CRITICAL
+        estado.clear()
+        log(f"Teste OK: a issue #{pendente} persistiu entre as execuções e foi liberada.")
+        return EXIT_OK
+    except StateError as e:
+        log(f"Teste FALHOU: não consegui ler ou gravar a issue ({e}).")
+        return EXIT_CRITICAL
 
 
 # ---------- fluxo ----------
@@ -333,7 +353,7 @@ def _run(cfg, gw, notify, state, sleep, clock):
     pendente = state.pending()  # só importa sem VM: a anotação existe para impedir um novo pedido
     if pendente:
         return _critico(notify, f"um pedido anterior (issue #{pendente}) ainda não tem VM na listagem; nada será "
-                                "criado. Confira o console: só feche a issue se nenhuma VM tiver sido criada")
+                                "criado. Para liberar, só feche depois de confirmar no console que não há VM ativa nem em criação, nem boot volume sobrando")
 
     ads = [cfg.availability_domain] if cfg.availability_domain else gw.availability_domains()
     if not ads:
@@ -668,6 +688,10 @@ class OciGateway:
 
 def main():
     env = os.environ
+    etapa = env.get("TESTAR_TRAVA", "").strip()
+    if etapa in ("gravar", "conferir"):
+        estado = IssueState(env.get("GITHUB_REPOSITORY", ""), env.get("GITHUB_TOKEN", ""), title=TEST_TITLE)
+        return testar_trava(estado, etapa)
     modo = mode_from_env(env)
     if modo == OFF:
         log("Provisionamento desabilitado (PROVISION_ENABLED não é 'true') e sem dry-run. Nada foi feito.")

@@ -536,6 +536,51 @@ class IpPublicoIlegivel(Base):
                 self.assertNotIn("IP público", self.avisos[0][1])
 
 
+class TesteDaTrava(unittest.TestCase):
+    """Duas execuções contra um GitHub em memória, sem Oracle."""
+
+    def setUp(self):
+        self.issues = []
+
+    def send(self, token, method, path, body=None):
+        if method == "GET":
+            return [dict(i) for i in self.issues]
+        if method == "POST":
+            self.issues.append({"number": len(self.issues) + 1, **body})
+        else:
+            self.issues[int(path.rsplit("/", 1)[1]) - 1].update(body)
+        return dict(self.issues[-1])
+
+    def executar(self, etapa):
+        env = {"TESTAR_TRAVA": etapa, "GITHUB_REPOSITORY": "dono/repo", "GITHUB_TOKEN": "token-falso"}
+        criar = p.IssueState
+        with mock.patch.dict(p.os.environ, env, clear=True), \
+                mock.patch.object(p, "IssueState", lambda *a, **k: criar(*a, send=self.send, **k)), \
+                mock.patch.object(p, "OciGateway", side_effect=AssertionError("o teste não usa a Oracle")):
+            return p.main()
+
+    def test_grava_numa_execucao_e_a_seguinte_encontra_e_libera(self):
+        self.assertEqual(self.executar("gravar"), p.EXIT_OK)
+        self.assertEqual([(i["title"], i["body"].split("\n")[0]) for i in self.issues], [(p.TEST_TITLE, p.PENDING)])
+        self.assertEqual(self.executar("conferir"), p.EXIT_OK)
+        self.assertEqual((len(self.issues), self.issues[0]["body"].split("\n")[0]), (1, p.FREE))
+
+    def test_conferir_sem_anotacao_anterior_falha(self):
+        self.assertEqual(self.executar("conferir"), p.EXIT_CRITICAL)
+        self.assertEqual(self.issues, [])
+
+    def test_nao_toca_na_trava_de_verdade(self):
+        self.issues.append({"number": 1, "title": p.STATE_TITLE, "body": p.PENDING})
+        self.executar("gravar")
+        self.executar("conferir")
+        self.assertEqual(self.issues[0]["body"], p.PENDING)
+
+    def test_workflow_oferece_o_teste(self):
+        wf = (RAIZ / ".github" / "workflows" / "provision-oracle-ampere.yml").read_text()
+        self.assertIn('options: ["nao", "gravar", "conferir"]', wf)
+        self.assertIn("TESTAR_TRAVA: ${{ inputs.testar_trava }}", wf)
+
+
 class IssueDeEstado(unittest.TestCase):
     def github(self, issues):
         self.chamadas = []
