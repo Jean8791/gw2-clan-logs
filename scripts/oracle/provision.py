@@ -232,7 +232,7 @@ def _github(token, method, path, body=None):
 
 class IssueState:
     """A Oracle pode demorar a listar uma VM criada por um pedido sem resposta. Por isso o pedido é
-    anotado numa issue ANTES de sair e só é liberado com resposta definitiva ou com a VM visível.
+    anotado numa issue ANTES de sair e só é liberado com recusa definitiva ou com a VM na listagem.
     Só valem issues abertas pelo bot (o repositório é público); fechar a issue libera à mão."""
 
     def __init__(self, repo, token, send=_github):
@@ -259,7 +259,7 @@ class IssueState:
 
     def _gravar(self, estado):
         corpo = (f"{estado}\n\nAtualizado em {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC pelo workflow. "
-                 "Pendente e sem VM: confira no console da Oracle que nada foi criado e feche esta issue.")
+                 "Pendente: só feche esta issue depois de confirmar no console da Oracle que nada foi criado.")
         if self.numero:
             self.send(self.token, "PATCH", f"/repos/{self.repo}/issues/{self.numero}", {"body": corpo})
         else:
@@ -332,8 +332,8 @@ def _run(cfg, gw, notify, state, sleep, clock):
         return _existente(cfg, gw, notify, existentes[0])
     pendente = state.pending()  # só importa sem VM: a anotação existe para impedir um novo pedido
     if pendente:
-        return _critico(notify, f"um pedido anterior ficou sem resposta conclusiva (issue #{pendente}) e nenhuma "
-                                "VM apareceu; nada será criado. Confira o console e feche a issue para liberar")
+        return _critico(notify, f"um pedido anterior (issue #{pendente}) ainda não tem VM na listagem; nada será "
+                                "criado. Confira o console: só feche a issue se nenhuma VM tiver sido criada")
 
     ads = [cfg.availability_domain] if cfg.availability_domain else gw.availability_domains()
     if not ads:
@@ -379,8 +379,9 @@ def _run(cfg, gw, notify, state, sleep, clock):
                     break
                 return _tratar(notify, categoria, e)
             log(f"Pedido de criação aceito ({ocpus} OCPU/{memory} GB). Aguardando a VM ligar.")
-            _liberar_com_vm(state)
-            return _aguardar(cfg, gw, notify, inst, sleep)
+            codigo = _aguardar(cfg, gw, notify, inst, sleep)
+            _liberar_se_listada(cfg, gw, state, inst["id"])
+            return codigo
     log("Sem capacidade agora. Tenta na próxima execução.")
     return EXIT_OK
 
@@ -396,6 +397,18 @@ def _liberar_com_vm(state, so_se_pendente=False):
             state.clear()
     except StateError as e:
         log(f"A VM existe, mas não liberei a anotação ({e}); a próxima execução tenta de novo.")
+
+
+def _liberar_se_listada(cfg, gw, state, ocid):
+    """O aceite não basta: enquanto a listagem não mostrar a VM, outra execução poderia pedir outra."""
+    try:
+        listada = any(i["id"] == ocid for i in gw.find_instances(cfg.name))
+    except (NetworkError, ApiError):
+        listada = False
+    if listada:
+        _liberar_com_vm(state)
+    else:
+        log("A VM ainda não foi confirmada na listagem; o pedido continua pendente.")
 
 
 def _inconclusivo(cfg, gw, notify, state, sleep):

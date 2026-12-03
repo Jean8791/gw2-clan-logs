@@ -2,6 +2,8 @@
 
     python3 -m unittest discover -s tests/oracle -v
 """
+import io
+import json
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -491,6 +493,38 @@ class PedidoPendente(Base):
         self.assertNotIn("203.0.113.9", saida)
 
 
+class AceitoAindaInvisivel(Base):
+    """A Oracle aceitou o pedido, mas a listagem ainda não mostra a VM."""
+
+    DEPOIS = datetime(2026, 12, 2, 3, 40, tzinfo=timezone.utc)  # outra janela de token
+
+    def test_segunda_execucao_nao_pede_outra_vm(self):
+        for leituras in (1, 10_000):  # ligou na 1ª execução, ou ainda criando quando ela terminou
+            with self.subTest(leituras=leituras):
+                gw = GatewayFalso(lista_vazia_ate=10_000, leituras_ate_rodar=leituras)
+                estado = EstadoFalso()
+                self.assertEqual(self.executar(gw, estado), p.EXIT_OK)
+                self.assertEqual((len(gw.launches), estado.pendente), (1, 7))
+                self.assertEqual(self.executar(gw, estado, agora=self.DEPOIS), p.EXIT_CRITICAL)
+                self.assertEqual((len(gw.launches), estado.pendente, self.tipos()), (1, 7, ["critico"]))
+
+                gw.lista_vazia_ate = 0  # a VM aparece: libera sem novo pedido
+                self.assertEqual(self.executar(gw, estado, agora=self.DEPOIS), p.EXIT_OK)
+                self.assertEqual((len(gw.launches), estado.pendente), (1, None))
+
+    def test_listagem_que_falha_depois_do_aceite_mantem_pendente(self):
+        gw, estado = GatewayFalso(), EstadoFalso()
+        aceitar = gw.launch
+
+        def aceitar_e_perder_a_listagem(*args):
+            gw.erros["find_instances"] = p.NetworkError("sem rede")
+            return aceitar(*args)
+
+        gw.launch = aceitar_e_perder_a_listagem
+        self.assertEqual(self.executar(gw, estado), p.EXIT_OK)
+        self.assertEqual((self.tipos(), estado.pendente), (["sucesso"], 7))
+
+
 class IpPublicoIlegivel(Base):
     def test_vm_criada_e_avisada_mesmo_sem_conseguir_ler_o_ip(self):
         for falha in (p.NetworkError("sem rede"), erro(404, "NotAuthorizedOrNotFound")):
@@ -552,6 +586,33 @@ class IssueDeEstado(unittest.TestCase):
         outras.append(self.issue(1, p.PENDING, pull_request={}))
         self.assertIsNone(self.github(list(outras)).pending())
         self.assertEqual(self.github(outras + [self.issue(5, p.PENDING)]).pending(), 5)
+
+    def test_caminho_http_com_sucesso_cria_edita_e_le_a_issue(self):
+        pedidos = []
+        respostas = [[], {"number": 12}, {"number": 12}, [self.issue(12, p.FREE)]]
+
+        def abrir(req):
+            pedidos.append(req)
+            return io.BytesIO(json.dumps(respostas[len(pedidos) - 1]).encode())
+
+        with mock.patch.object(p, "_abrir", abrir):
+            estado = p.IssueState("dono/repo", "token-falso")
+            self.assertIsNone(estado.pending())
+            estado.mark()
+            estado.clear()
+            self.assertIsNone(p.IssueState("dono/repo", "token-falso").pending())
+
+        base = "https://api.github.com/repos/dono/repo/issues"
+        lista = f"{base}?state=open&per_page=100&creator=github-actions%5Bbot%5D&page=1"
+        self.assertEqual([(r.get_method(), r.full_url) for r in pedidos],
+                         [("GET", lista), ("POST", base), ("PATCH", f"{base}/12"), ("GET", lista)])
+        for r in pedidos:
+            self.assertEqual((r.get_header("Authorization"), r.get_header("Accept"), r.get_header("Content-type")),
+                             ("Bearer token-falso", "application/vnd.github+json", "application/json"))
+        self.assertIsNone(pedidos[0].data)
+        criada, editada = json.loads(pedidos[1].data), json.loads(pedidos[2].data)
+        self.assertEqual((criada["title"], criada["body"].split("\n")[0]), (p.STATE_TITLE, p.PENDING))
+        self.assertEqual((list(editada), editada["body"].split("\n")[0]), (["body"], p.FREE))
 
     def test_erro_de_http_vira_state_error(self):
         with mock.patch.object(p, "_abrir", side_effect=OSError("fora")):
