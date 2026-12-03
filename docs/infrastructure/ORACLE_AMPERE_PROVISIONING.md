@@ -54,7 +54,7 @@ cron (minutos 17 e 47) ──► workflow (PROVISION_ENABLED=true?) ──► pr
 
 ### 1. Compartimento exclusivo e usuário IAM (Oracle)
 1. Crie o compartimento `gw2-a1` (filho do raiz), **separado do servidor em produção**, e nele uma VCN com sub-rede **pública** (portas 80/443/22 liberadas na security list). Assim as permissões de escrita nunca tocam a produção.
-2. Crie o grupo e o usuário `gha-provision` (sem senha de console, sem administrador) e gere a API key **no seu computador** (privada em arquivo 600 fora de repositório; só a pública vai para o console). Anote a *fingerprint*.
+2. Crie o grupo e o usuário `gha-provision` (sem senha de console, sem administrador; a Oracle exige um e-mail para criar o usuário) e gere a API key **no seu computador** (privada em arquivo 600 fora de repositório; só a pública vai para o console). Anote a *fingerprint*.
 3. Política sugerida (**valide no construtor de políticas e com o dry-run; não presuma que está completa**):
 ```
 # escrita: só no compartimento novo; sem apagar nada
@@ -65,10 +65,9 @@ allow group gha-provision to use volume-family in compartment gw2-a1
 allow group gha-provision to read instance-family in tenancy
 allow group gha-provision to read volume-family in tenancy
 allow group gha-provision to inspect compartments in tenancy
-allow group gha-provision to inspect availability-domains in tenancy
 allow group gha-provision to inspect tenancies in tenancy
 ```
-`inspect compartments in tenancy` é o que permite o `access_level=ANY`.
+`inspect compartments in tenancy` é o que permite o `access_level=ANY` e a listagem dos Availability Domains (não existe o tipo `availability-domains`: a Oracle recusa a política com *No permissions found*).
 
 Sem permissão de excluir instância, volume ou rede, e nada de escrita no compartimento da VM atual. Se a Oracle exigir `manage instance-family` para o `LaunchInstance`, a VM nova passa a poder ser apagada pela automação (a atual, não): mantenha o compartimento exclusivo e confira. Se a leitura tenancy-wide for negada, o script bloqueia a criação em vez de arriscar.
 
