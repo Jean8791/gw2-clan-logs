@@ -546,7 +546,7 @@ class TesteDaTrava(unittest.TestCase):
         if method == "GET":
             return [dict(i) for i in self.issues]
         if method == "POST":
-            self.issues.append({"number": len(self.issues) + 1, **body})
+            self.issues.append({"number": len(self.issues) + 1, "user": {"login": p.BOT}, **body})
         else:
             self.issues[int(path.rsplit("/", 1)[1]) - 1].update(body)
         return dict(self.issues[-1])
@@ -570,7 +570,7 @@ class TesteDaTrava(unittest.TestCase):
         self.assertEqual(self.issues, [])
 
     def test_nao_toca_na_trava_de_verdade(self):
-        self.issues.append({"number": 1, "title": p.STATE_TITLE, "body": p.PENDING})
+        self.issues.append({"number": 1, "title": p.STATE_TITLE, "body": p.PENDING, "user": {"login": p.BOT}})
         self.executar("gravar")
         self.executar("conferir")
         self.assertEqual(self.issues[0]["body"], p.PENDING)
@@ -595,7 +595,7 @@ class IssueDeEstado(unittest.TestCase):
         return p.IssueState("dono/repo", "token-falso", send=send)
 
     def issue(self, numero, corpo, **o):
-        return {"number": numero, "title": p.STATE_TITLE, "body": corpo, **o}
+        return {"number": numero, "title": p.STATE_TITLE, "body": corpo, "user": {"login": p.BOT}, **o}
 
     def escritas(self):
         return [(m, path) for m, path, _ in self.chamadas if m != "GET"]
@@ -620,21 +620,33 @@ class IssueDeEstado(unittest.TestCase):
         for corpo in (p.PENDING, "editado à mão", "", None):
             self.assertEqual(self.github([self.issue(3, corpo)]).pending(), 3, corpo)
 
-    def test_pede_so_issues_abertas_do_bot(self):
+    def test_pede_so_issues_abertas_e_filtra_no_servidor_por_cada_autor_valido(self):
         self.github([]).pending()
-        caminho = self.chamadas[0][1]
-        self.assertIn("state=open", caminho)
-        self.assertIn("creator=github-actions%5Bbot%5D", caminho)
+        caminhos = [c[1] for c in self.chamadas]
+        self.assertEqual(len(caminhos), 2)
+        self.assertTrue(all("state=open" in c for c in caminhos))
+        self.assertIn("creator=github-actions%5Bbot%5D", caminhos[0])
+        self.assertIn("creator=dono", caminhos[1])
+
+    def test_vale_a_issue_do_bot_e_a_do_dono_do_repositorio(self):
+        for autor in (p.BOT, "dono", "Dono"):
+            estado = self.github([self.issue(3, p.PENDING, user={"login": autor})])
+            self.assertEqual(estado.pending(), 3, autor)
+
+    def test_ignora_issue_de_estranho_no_repositorio_publico(self):
+        estado = self.github([self.issue(3, p.PENDING, user={"login": "estranho"}), self.issue(4, p.FREE)])
+        self.assertIsNone(estado.pending())
+        self.assertEqual(estado.numero, 4)
 
     def test_ignora_outros_titulos_e_pull_requests_e_le_todas_as_paginas(self):
-        outras = [{"number": n, "title": "outra", "body": ""} for n in range(100)]
+        outras = [{"number": n, "title": "outra", "body": "", "user": {"login": p.BOT}} for n in range(100)]
         outras.append(self.issue(1, p.PENDING, pull_request={}))
         self.assertIsNone(self.github(list(outras)).pending())
         self.assertEqual(self.github(outras + [self.issue(5, p.PENDING)]).pending(), 5)
 
     def test_caminho_http_com_sucesso_cria_edita_e_le_a_issue(self):
         pedidos = []
-        respostas = [[], {"number": 12}, {"number": 12}, [self.issue(12, p.FREE)]]
+        respostas = [[], [], {"number": 12}, {"number": 12}, [self.issue(12, p.FREE)], []]
 
         def abrir(req):
             pedidos.append(req)
@@ -648,14 +660,15 @@ class IssueDeEstado(unittest.TestCase):
             self.assertIsNone(p.IssueState("dono/repo", "token-falso").pending())
 
         base = "https://api.github.com/repos/dono/repo/issues"
-        lista = f"{base}?state=open&per_page=100&creator=github-actions%5Bbot%5D&page=1"
+        bot = f"{base}?state=open&per_page=100&creator=github-actions%5Bbot%5D&page=1"
+        dono = f"{base}?state=open&per_page=100&creator=dono&page=1"
         self.assertEqual([(r.get_method(), r.full_url) for r in pedidos],
-                         [("GET", lista), ("POST", base), ("PATCH", f"{base}/12"), ("GET", lista)])
+                         [("GET", bot), ("GET", dono), ("POST", base), ("PATCH", f"{base}/12"), ("GET", bot), ("GET", dono)])
         for r in pedidos:
             self.assertEqual((r.get_header("Authorization"), r.get_header("Accept"), r.get_header("Content-type")),
                              ("Bearer token-falso", "application/vnd.github+json", "application/json"))
         self.assertIsNone(pedidos[0].data)
-        criada, editada = json.loads(pedidos[1].data), json.loads(pedidos[2].data)
+        criada, editada = json.loads(pedidos[2].data), json.loads(pedidos[3].data)
         self.assertEqual((criada["title"], criada["body"].split("\n")[0]), (p.STATE_TITLE, p.PENDING))
         self.assertEqual((list(editada), editada["body"].split("\n")[0]), (["body"], p.FREE))
 

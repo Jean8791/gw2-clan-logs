@@ -234,21 +234,25 @@ def _github(token, method, path, body=None):
 class IssueState:
     """A Oracle pode demorar a listar uma VM criada por um pedido sem resposta. Por isso o pedido é
     anotado numa issue ANTES de sair e só é liberado com recusa definitiva ou com a VM na listagem.
-    Só valem issues abertas pelo bot (o repositório é público); fechar a issue libera à mão."""
+    Só valem issues abertas pelo bot (workflow) ou pelo dono do repositório (execução local), pois o
+    repositório é público; fechar a issue libera à mão."""
 
     def __init__(self, repo, token, send=_github, title=STATE_TITLE):
         self.repo, self.token, self.send, self.title = repo, token, send, title
+        self.autores = (BOT.lower(), repo.split("/")[0].lower())
         self.numero = None
 
     def _issues(self):
-        pagina = 1
-        while True:
-            lote = self.send(self.token, "GET", f"/repos/{self.repo}/issues?state=open&per_page=100"
-                             f"&creator={urllib.parse.quote(BOT)}&page={pagina}")
-            yield from (i for i in lote if i["title"] == self.title and "pull_request" not in i)
-            if len(lote) < 100:
-                return
-            pagina += 1
+        for autor in self.autores:
+            pagina = 1
+            while True:
+                lote = self.send(self.token, "GET", f"/repos/{self.repo}/issues?state=open&per_page=100"
+                                 f"&creator={urllib.parse.quote(autor)}&page={pagina}")
+                yield from (i for i in lote if i["title"] == self.title and "pull_request" not in i
+                            and i["user"]["login"].lower() in self.autores)
+                if len(lote) < 100:
+                    break
+                pagina += 1
 
     def pending(self):
         """Número da issue com pedido pendente, ou None. Corpo irreconhecível conta como pendente."""
@@ -259,7 +263,7 @@ class IssueState:
         return None
 
     def _gravar(self, estado):
-        corpo = (f"{estado}\n\nAtualizado em {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC pelo workflow. "
+        corpo = (f"{estado}\n\nAtualizado em {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC pelo workflow ou pela execução local. "
                  "Pendente: só feche depois de confirmar no console que não há VM ativa nem em criação, nem boot volume sobrando.")
         if self.numero:
             self.send(self.token, "PATCH", f"/repos/{self.repo}/issues/{self.numero}", {"body": corpo})
