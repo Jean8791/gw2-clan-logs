@@ -1,0 +1,23 @@
+# Tenta criar a VM Oracle A1 a cada ~5 min na sua máquina. Veja o README.md desta pasta.
+#   docker compose -f scripts/oracle/docker-compose.yml up -d --build
+services:
+  provision-a1:
+    build: .
+    container_name: provision-a1
+    restart: unless-stopped
+    # o usuário do container precisa ler os arquivos 600 da sua pasta: `id -u` na sua máquina
+    user: "${PROVISION_UID:-1000}"
+    init: true  # sem isso o bash é o PID 1 e ignora o SIGTERM do docker stop/restart
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    environment:
+      INTERVALO: "${INTERVALO:-300}"
+      DRY_RUN: "${DRY_RUN:-}"
+    volumes:
+      - ${HOME}/.config/gw2-provision:/run/segredos:ro
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
