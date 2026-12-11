@@ -55,7 +55,7 @@ export const STAT_KEYS = [
   "resolOut",
   "furyOut",
   "superspeedOut",
-  // o mesmo volume gerado só para o grupo (inclui o próprio jogador) e só para si
+  // o mesmo volume gerado só para o grupo (sem o próprio jogador) e só para si
   "stabGroup",
   "quickGroup",
   "alacGroup",
@@ -228,7 +228,7 @@ const BASE_META: Record<Exclude<StatKey, ScopedKey | GroupUpKey | EffKey | Waste
 };
 
 const SCOPE_HINT: Record<"group" | "self", string> = {
-  group: "Volume gerado para o seu grupo (inclui você)",
+  group: "Volume gerado para os outros do seu grupo (não inclui você)",
   self: "Volume gerado só para você",
 };
 
