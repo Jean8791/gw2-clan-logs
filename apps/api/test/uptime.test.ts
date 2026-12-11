@@ -51,6 +51,20 @@ describe("extractFight: uptime dos boons (em milissegundos com o boon)", () => {
     expect(mine(fightWithUptimes()).quickUp).toBeCloseTo(0.076 * 60000, 3);
   });
 
+  it("o Elite Insights às vezes passa de 100% (tempo ativo de luta curta): o uptime fica limitado a 100% do tempo ativo", () => {
+    const p = mine(fightWithUptimes({ extra: (j) => (j.buffUptimesActive = [up(STAB, 0.7, 104.025), up(MIGHT, 5.6, 100.4), up(QUICK, 103.3, 0)]) }));
+
+    expect(p.stabUp).toBe(60000);
+    expect(p.mightUp).toBe(60000);
+    expect(p.quickUp).toBe(60000);
+  });
+
+  it("limitar o % não mexe na média de pilhas do might (que pode passar de 100)", () => {
+    const p = mine(fightWithUptimes({ extra: (j) => (j.buffUptimesActive = [up(MIGHT, 120, 100.4)]) }));
+
+    expect(uptimeValue("mightStacks", p.mightStacks, p.activeMs)).toBeCloseTo(120, 5);
+  });
+
   it("might: presence vira o %, e o uptime vira a média de pilhas", () => {
     const p = mine(fightWithUptimes());
 
