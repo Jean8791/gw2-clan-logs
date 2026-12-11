@@ -1,0 +1,62 @@
+name: Provisionar Oracle Ampere A1
+
+# Uma tentativa por execução, sem laço. Repositório público: runner padrão é gratuito.
+# DESLIGADO por padrão: só cria com a Variable PROVISION_ENABLED=true. Pausa: apague ou ponha false.
+# Frequência: mude o cron abaixo (cron não lê variáveis).
+# Manual: "Run workflow"; dry_run marcado = só lê a Oracle (funciona mesmo desligado), não escreve nada.
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Só validar (não cria nada)"
+        type: boolean
+        default: true
+      testar_trava:
+        description: "Testar a anotação do pedido (não usa a Oracle)"
+        type: choice
+        options: ["nao", "gravar", "conferir"]
+        default: "nao"
+
+permissions:
+  contents: read
+  issues: write # só para a issue que anota o pedido em andamento (impede pedido repetido)
+
+concurrency:
+  group: provision-oracle-ampere
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    if: github.event_name == 'workflow_dispatch' || vars.PROVISION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install --no-cache-dir --require-hashes -r scripts/oracle/requirements.txt
+      - name: Tentar criar a instância
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          OCI_SUBNET_OCID: ${{ secrets.OCI_SUBNET_OCID }}
+          OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          PROVISION_ENABLED: ${{ vars.PROVISION_ENABLED }}
+          OCI_REGION: ${{ vars.OCI_REGION }}
+          OCI_AVAILABILITY_DOMAIN: ${{ vars.OCI_AVAILABILITY_DOMAIN }}
+          INSTANCE_NAME: ${{ vars.INSTANCE_NAME }}
+          ALLOW_FALLBACK: ${{ vars.ALLOW_FALLBACK }}
+          NOTIFY_PUBLIC_IP: ${{ vars.NOTIFY_PUBLIC_IP }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          TESTAR_TRAVA: ${{ inputs.testar_trava }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/oracle/provision.py

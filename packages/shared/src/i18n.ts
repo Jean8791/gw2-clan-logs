@@ -1001,7 +1001,7 @@ const BASE_EN: Record<Exclude<StatKey, ScopedKey | GroupUpKey | EffKey | WasteKe
   evaded: { label: "Evaded attacks", short: "Evaded" },
 };
 
-const SCOPE_HINT_EN = { Group: "Volume generated for your group (includes you)", Self: "Volume generated only for you" };
+const SCOPE_HINT_EN = { Group: "Volume generated for the others in your group (does not include you)", Self: "Volume generated only for you" };
 
 /** Os boons "Out" (squad) ganham as versões Group e Self, com o mesmo nome e a dica do alcance. */
 const scopedEn = (): Record<ScopedKey, StatEn> =>
