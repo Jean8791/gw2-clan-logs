@@ -302,7 +302,8 @@ export function extractFight(r: J): ExtractedFight {
       // boon em pilha: o % é o tempo com pelo menos uma pilha (presence), e o uptime é a média de pilhas
       const presence = num(d, "presence");
       const stacking = typeof buffMap[`b${id}`]?.stacking === "boolean" ? buffMap[`b${id}`].stacking : presence > 0;
-      s[key] = ((stacking ? presence : num(d, "uptime")) / 100) * activeMs;
+      // o EI chega a passar de 100% (até ~104% em luta curta, medido): o tempo com o boon não passa do tempo ativo
+      s[key] = (Math.min(stacking ? presence : num(d, "uptime"), 100) / 100) * activeMs;
       if (id === MIGHT_ID) s.mightStacks = num(d, "uptime") * activeMs;
     }
 
